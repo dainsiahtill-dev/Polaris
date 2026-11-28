@@ -175,6 +175,30 @@ async def test_required_qa_reads_actual_file_cannot_write_and_reports_native_dec
     )
 
 
+
+async def test_missing_qa_binding_never_reuses_a_director_or_default_client(
+    isolated_workspace: Path, scripted_provider: ScriptedProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polaris.cells.roles.runtime.public import engineering_service as runtime
+
+    (isolated_workspace / "value.txt").write_text("2", encoding="utf-8")
+    injected = scripted_provider.client("openai", isolated_workspace, monkeypatch)
+    owner = EngineeringRunService(isolated_workspace, client=injected, require_qa=True, permission_resolver=lambda _row: _scope(isolated_workspace))
+    original = runtime._native_bindings
+    monkeypatch.setattr(runtime, "_native_bindings", lambda role: () if role == "qa" else original(role))
+    scripted_provider.enqueue_json(_text("Director handed over the candidate."))
+    scripted_provider.enqueue_json(_calls(("qa-must-not-run", "read_file", {"file": "value.txt"})))
+    scripted_provider.enqueue_json(_calls(("not-independent", "report_review", {"approved": True, "feedback": "unbound"})))
+    row, limits = await _run(owner)
+    assert row["qa_verdict"] != "approved" and row["project_outcome"] != "accepted"
+    assert len(scripted_provider.requests) == 1, "only the Director's physical request was granted"
+    with pytest.raises(ValueError, match="QA provider"):
+        runtime._native_client(isolated_workspace, limits, "qa")
+    with pytest.raises(ValueError, match="QA provider"):
+        await owner.chat_role("qa", "Discuss the result.", limits=limits)
+    assert len(scripted_provider.requests) == 1
+
+
 async def test_qa_text_claim_without_observed_report_is_unknown(
     isolated_workspace: Path,
     scripted_provider: ScriptedProvider,

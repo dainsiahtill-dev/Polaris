@@ -151,6 +151,8 @@ class TestV2ChannelToSubject:
             "status.snapshot",
             "status.resident",
             "status.instances",
+            "status.work_plan",
+            "status.capacity",
         }
 
     def test_values_are_strings(self) -> None:

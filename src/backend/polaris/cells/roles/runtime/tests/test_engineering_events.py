@@ -95,7 +95,9 @@ def _actual_typescript_fold(workspace: Path, fixture: dict[str, Any]) -> dict[st
     result = subprocess.run(
         ["node", str(consumer), str(fixture_path)], capture_output=True, text=True, encoding="utf-8", check=True
     )
-    return json.loads(result.stdout)
+    folded = json.loads(result.stdout)
+    assert isinstance(folded, dict), "TypeScript folding must return a projection object"
+    return folded
 
 
 @pytest.mark.parametrize(
@@ -490,6 +492,38 @@ async def test_native_observation_journal_failure_does_not_resend_provider(
     )
 
 
+
+def test_shared_capacity_event_rejects_foreign_or_identifying_payloads(isolated_workspace: Path) -> None:
+    from polaris.delivery.ws.engineering_events import engineering_event_envelope
+
+    scope_id = "ab" * 16
+    capacity: dict[str, Any] = {
+        "scope": "host_shared_pool", "scope_id": scope_id, "revision": 7, "observed_at": 12.5,
+        "observation_mode": "realtime", "subscription_limit": None,
+        "platform_limit": 1, "reserved": 1, "occupied": 0, "unknown_holds": 0, "dispatchable": 0,
+        "pools": [{"pool_id": "host-pool", "source": "host-policy", "limit": 1, "reserved": 1, "occupied": 0,
+                   "unknown_holds": 0, "dispatchable": 0, "observed_at": 12.5}], "unknown": [],
+    }
+    body = {"workspace": str(isolated_workspace), "scope_id": scope_id, "revision": 7, "capacity": capacity}
+    event = {"workspace": str(isolated_workspace), "kind": "capacity.changed", "created_at": 12.5, "payload": body}
+    subject, envelope = engineering_event_envelope(event)
+    assert subject == f"hp.runtime.{envelope.workspace_key}.status.capacity"
+    assert envelope.run_id == "" and envelope.payload == body
+    assert envelope.event_id == f"capacity:{envelope.workspace_key}:{scope_id}:7"
+    bad_inputs = [
+        {**body, "workspace": "/foreign"},
+        {**body, "revision": True},
+        {**body, "scope_id": "not-a-resource-id"},
+        {**body, "capacity": {**capacity, "revision": 6}},
+        {**body, "capacity": {**capacity, "attempts": [{"workspace": "/foreign"}]}},
+        {**body, "capacity": {**capacity, "pools": [{"pool_id": "sample", "workspace": "/foreign"}]}},
+        {**body, "capacity": {**capacity, "pools": [{**capacity["pools"][0], "source": "a" * 170_000}]}},
+    ]
+    for payload in bad_inputs:
+        with pytest.raises(ValueError):
+            engineering_event_envelope({**event, "payload": payload})
+
+
 async def test_real_private_jetstream_ack_reconnect_and_workspace_filter(
     isolated_workspace: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -620,6 +654,60 @@ async def test_real_private_jetstream_ack_reconnect_and_workspace_filter(
             }
             assert not service.event_delivery_error and not snapshot["native_observation_error"]
             assert len(scripted_provider.requests) == 1
+
+            # HTTP and direct commands publish the same committed plan fact. A
+            # subscriber resuming from a JetStream cursor sees the later claim.
+            from polaris.cells.roles.runtime.tests.test_engineering_work_plan import spore_plan
+            from polaris.delivery.http.tests.test_engineering_runs import _app, _client, _settings
+
+            plan_stream = ws_consumer_manager.JetStreamConsumerManager(
+                client_id=f"plan-{uuid4().hex}",
+                workspace_key=envelope.workspace_key,
+                channels=["status.work_plan"],
+                tail=0,
+            )
+            managers.append(plan_stream)
+            assert await plan_stream.connect()
+            app = _app(_settings(isolated_workspace), scripted_provider, monkeypatch)
+            app.state.engineering_run_service = service
+            async with _client(app) as http:
+                body = {"workspace": str(isolated_workspace), "request_key": "http-plan", "plan": spore_plan()}
+                result = await http.post("/v2/engineering/work-plans", json=body)
+                assert result.status_code == 200
+                digest = result.json()["plan_sha256"]
+                initial = await plan_stream.next_message(timeout=5)
+                assert initial is not None and initial.run_id == ""
+                assert initial.payload["view"] == result.json()["view"]
+                assert initial.payload["revision"] == 1 and initial.channel == "status.work_plan"
+                await plan_stream.ack_cursor(initial.cursor)
+                saved = plan_stream.get_current_cursor()
+                await plan_stream.disconnect()
+                await asyncio.to_thread(
+                    service.claim_work,
+                    workspace=isolated_workspace,
+                    plan_sha256=digest,
+                    task_id="skeleton-ik",
+                    agent_id="builder",
+                    attempt_id="local-1",
+                    pool_id="local",
+                    slots=1,
+                )
+                await service.flush_events()
+                recovery = ws_consumer_manager.JetStreamConsumerManager(
+                    client_id=f"plan-{uuid4().hex}",
+                    workspace_key=envelope.workspace_key,
+                    channels=["status.work_plan"],
+                    initial_cursor=saved,
+                )
+                managers.append(recovery)
+                assert await recovery.connect()
+                replay = await recovery.next_message(timeout=5)
+                assert replay is not None and replay.cursor > saved and replay.payload["revision"] == 2
+                plan_response = await http.get("/v2/engineering/work-plans", params={"request_key": "http-plan"})
+                assert plan_response.status_code == 200 and replay.payload["view"] == plan_response.json()
+                denied = await http.get("/v2/engineering/work-plans", params={"workspace": str(foreign)})
+                assert denied.status_code == 403
+                await recovery.ack_cursor(replay.cursor)
         finally:
             for manager in managers:
                 await manager.disconnect()

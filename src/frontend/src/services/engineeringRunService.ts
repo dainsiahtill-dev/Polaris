@@ -19,6 +19,17 @@ async function snapshotResult(request: Promise<ApiResult<unknown>>): Promise<Api
 export function startEngineeringRun(options: EngineeringStartOptions): Promise<ApiResult<EngineeringRunSnapshot>> {
   return snapshotResult(apiPost<unknown>('/v2/engineering/runs', options, '启动工程运行失败'));
 }
+export function getWorkPlan(workspace: string, requestKey?: string): Promise<ApiResult<unknown>> {
+  const params = new URLSearchParams({ workspace });
+  if (requestKey) params.set('request_key', requestKey);
+  return apiGet<unknown>(`/v2/engineering/work-plans?${params.toString()}`, '项目计划不可用');
+}
+export function authorWorkPlan(input: {workspace:string; request_key:string; project:string; goal:string; materials:string[]}):Promise<ApiResult<unknown>> {
+  return apiPost<unknown>('/v2/engineering/work-plans/from-goal',input,'PM / CE 规划失败');
+}
+export function dispatchReadyWork(workspace: string, version: string): Promise<ApiResult<unknown>> {
+  return apiPost<unknown>(`/v2/engineering/work-plans/${encodeURIComponent(version)}/dispatch-ready`, { workspace }, '派发未确认');
+}
 export function getEngineeringRun(id: string, workspace: string): Promise<ApiResult<EngineeringRunSnapshot>> {
   return snapshotResult(apiGet<unknown>(`/v2/engineering/runs/${encodeURIComponent(id)}?workspace=${encodeURIComponent(workspace)}`, '工程运行不可用'));
 }

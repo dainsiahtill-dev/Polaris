@@ -6,6 +6,7 @@ two and maps ordinary entry arguments; it has no task store or execution loop.
 
 from __future__ import annotations
 
+import os
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -154,6 +155,19 @@ def create_engineering_service(
     _prepare_model_runtime(settings, workspace)
     from polaris.delivery.ws.engineering_events import publish_engineering_event
 
+    capacity_root = os.environ.get("KERNELONE_ENGINEERING_SHARED_CAPACITY_ROOT")
+    capacity_admission = None
+    if capacity_root is not None:
+        from polaris.cells.roles.runtime.public.engineering_service import EngineeringCapacityAdmission
+        from polaris.infrastructure.db.adapters.sqlite_adapter import SqliteAdapter
+        from polaris.infrastructure.messaging.nats.shared_capacity import CapacityJetStreamTransport
+
+        capacity_admission = EngineeringCapacityAdmission.from_host(
+            Path(capacity_root),
+            sqlite_adapter=SqliteAdapter(),
+            transport=CapacityJetStreamTransport() if settings.nats.enabled else None,
+        )
+
     def current_profile(row: dict[str, Any]) -> PermissionScope:
         profile_id = row.get("permission_profile_id")
         if not isinstance(profile_id, str) or not profile_id:
@@ -163,6 +177,7 @@ def create_engineering_service(
 
     return EngineeringRunService(
         workspace,
+        capacity_admission=capacity_admission,
         permission_resolver=current_profile,
         writable_output_roots=_roots(
             workspace, settings.server.engineering_verification_output_roots, future_outputs=True

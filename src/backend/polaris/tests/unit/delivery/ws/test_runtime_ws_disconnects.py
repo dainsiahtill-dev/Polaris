@@ -97,6 +97,11 @@ def test_runtime_llm_token_event_does_not_affect_status() -> None:
     )
 
 
+def test_work_plan_push_does_not_rebuild_unrelated_run_status() -> None:
+    assert not _runtime_event_affects_status({"channel": "status.work_plan", "kind": "work_plan.changed"})
+    assert not _runtime_event_affects_status({"channel": "status.capacity", "kind": "capacity.changed"})
+
+
 @pytest.mark.asyncio
 async def test_runtime_loop_treats_starlette_disconnect_race_as_normal_close() -> None:
     close_code, close_reason = await run_main_loop(

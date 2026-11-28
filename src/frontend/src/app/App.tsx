@@ -15,16 +15,20 @@ import { LauncherWorkspace } from '@/app/launcher/LauncherWorkspace';
 import { shouldEnableGlobalBenchObserver } from '@/app/runtimeScope';
 import { useRuntime } from './hooks/useRuntime';
 import { ConsoleShell, MissionControlView } from './console';
+import { resolveBoundInstanceId, resolveWorkerWorkbench } from './dispatch/boundInstance';
+import { listInstances } from '@/services/instances';
 import {
   IconCompass, IconContext, IconFlask, IconFolder, IconGauge, IconInbox,
-  IconMonitor, IconSliders,
+  IconLayers, IconMonitor, IconSliders,
 } from './console/icons';
 import { devLogger } from '@/app/utils/devLogger';
 
 const SettingsModal = lazy(() => import('./components/SettingsModal').then((module) => ({ default: module.SettingsModal })));
+const DispatchPage = lazy(() => import('./dispatch/DispatchPage'));
 
 const VIEW_LABELS: Record<View, string> = {
   console: '工程工作台',
+  dispatch: '调度总控',
   contextos: 'ContextOS',
   files: '项目文件',
   history: '运行历史',
@@ -32,7 +36,11 @@ const VIEW_LABELS: Record<View, string> = {
   bench: '内部 Bench 观测',
 };
 
-type View = 'console' | 'contextos' | 'files' | 'history' | 'diagnostics' | 'bench';
+type View = 'console' | 'dispatch' | 'contextos' | 'files' | 'history' | 'diagnostics' | 'bench';
+
+function isDispatchLocation() {
+  return window.location.pathname.replace(/\/$/, '') === '/dispatch' || new URLSearchParams(window.location.search).get('view') === 'dispatch';
+}
 
 function readInitialRuntimeScope() {
   const params = new URLSearchParams(window.location.search);
@@ -59,11 +67,42 @@ function AppContent() {
   const bindingError = initial.instance && !initial.workspace
     ? '实例缺少 workspace 绑定。请从 Launcher 重新打开该实例。'
     : !workspace ? '尚未绑定工作区。请检查实例入口或系统配置。' : '';
-  const [role] = useState<EngineeringRole>(initial.role);
-  const [view, setView] = useState<View>('console');
+  const [role, setRole] = useState<EngineeringRole>(initial.role);
+  const [focusedRun, setFocusedRun] = useState(initial.run);
+  const [discoveredInstance, setDiscoveredInstance] = useState<{workspace:string;id:string} | null>(null);
+  useEffect(() => {
+    if (initial.instance || !workspace) return undefined;
+    let cancelled = false;
+    void listInstances().then((result) => {
+      if (cancelled || !result.ok || !result.data) return;
+      const found = resolveBoundInstanceId(result.data.instances, {
+        workspace,
+        pageOrigin: window.location.origin,
+      });
+      if (found.instanceId) setDiscoveredInstance({workspace,id:found.instanceId});
+    });
+    return () => { cancelled = true; };
+  }, [initial.instance, workspace]);
+  const instanceId = initial.instance || (discoveredInstance?.workspace===workspace?discoveredInstance.id:'');
+  const [view, selectView] = useState<View>(() => isDispatchLocation() ? 'dispatch' : 'console');
+  const setView = (next: View) => {
+    const url = new URL(window.location.href);
+    if ((next === 'dispatch') !== isDispatchLocation()) {
+      url.pathname = next === 'dispatch' ? '/dispatch' : '/';
+      url.searchParams.delete('view');
+      url.searchParams.delete('dispatch_source');
+      window.history.pushState(window.history.state, '', url);
+    }
+    selectView(next);
+  };
+  useEffect(() => {
+    const restore = () => selectView(isDispatchLocation() ? 'dispatch' : 'console');
+    window.addEventListener('popstate', restore);
+    return () => window.removeEventListener('popstate', restore);
+  }, []);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsError, setSettingsError] = useState('');
-  const engineering = useEngineeringRun({ workspace, sessionId: initial.run, enabled: !bindingError });
+  const engineering = useEngineeringRun({ workspace, sessionId: focusedRun, enabled: !bindingError });
   const internalBenchFlag = String(import.meta.env.VITE_POLARIS_INTERNAL_BENCH ?? '').trim();
   const internalBenchEnabled = internalBenchFlag === '1' || (import.meta.env.DEV && internalBenchFlag !== '0');
   const globalBenchObserverEnabled = shouldEnableGlobalBenchObserver(
@@ -91,6 +130,7 @@ function AppContent() {
   const railIcon = 'h-4.5 w-4.5 shrink-0';
   const railTop = [
     { id: 'console', label: '工程工作台', icon: <IconMonitor className={railIcon} />, pressed: view === 'console', onClick: () => setView('console') },
+    { id: 'dispatch', label: '调度总控', icon: <IconLayers className={railIcon} />, pressed: view === 'dispatch', onClick: () => setView('dispatch') },
   ];
   const railMid = [
     { id: 'contextos', label: 'ContextOS', icon: <IconContext className={railIcon} />, pressed: view === 'contextos', onClick: () => setView('contextos') },
@@ -100,6 +140,34 @@ function AppContent() {
     ...(globalBenchObserverEnabled ? [{ id: 'bench', label: '内部 Bench 观测', icon: <IconFlask className={railIcon} />, pressed: view === 'bench', onClick: () => setView('bench' as View) }] : []),
   ];
   const returnToConsole = () => setView('console');
+  const [agentOpenError,setAgentOpenError] = useState('');
+  const openAgent = async (identity: { instance: string; workspace: string; runId: string; role?:EngineeringRole }) => {
+    setAgentOpenError('');
+    if (!identity.runId || !instanceId || !identity.workspace || !identity.instance) return;
+    if (identity.instance!==instanceId || identity.workspace!==workspace) {
+      try {
+        const registry=await listInstances();
+        const url=registry.ok && registry.data && resolveWorkerWorkbench(registry.data.instances,identity);
+        if (!url)throw new Error('实例登记未确认此 Agent 的运行工作区或工作台入口。');
+        window.location.assign(url.toString());
+      } catch (error) {
+        setAgentOpenError(error instanceof Error?error.message:'读取 Agent 实例入口失败。');
+      }
+      return;
+    }
+    setFocusedRun(identity.runId);
+    setRole(identity.role??'director');
+    const url = new URL(window.location.href);
+    if (identity.instance) url.searchParams.set('instance', identity.instance);
+    url.searchParams.set('workspace', identity.workspace);
+    url.searchParams.set('engineering_run', identity.runId);
+    url.searchParams.set('engineering_role',identity.role??'director');
+    url.searchParams.delete('dispatch_source');
+    url.searchParams.delete('view');
+    url.pathname='/';
+    window.history.pushState(window.history.state,'',url);
+    selectView('console');
+  };
   return <ErrorBoundaryClass onError={(error) => devLogger.error(error.message)}>
     <ConsoleShell
       workspace={workspace}
@@ -114,13 +182,18 @@ function AppContent() {
         { id: 'launcher', label: 'Launcher', icon: <IconCompass className={railIcon} />, href: launcherUrl },
       ]}
     >
-      {bindingError ? <p role="alert" className="p-6 text-sm text-[var(--cx-red)]">{bindingError}</p>
+      {view === 'dispatch' ? <Suspense fallback={<p role="status" className="p-6">载入调度总控…</p>}><DispatchPage
+        workspace={bindingError ? '' : workspace} onOpenEngineering={returnToConsole}
+        runId={engineering.projection.snapshot?.workspace === workspace ? engineering.projection.snapshot.session_id : ''}
+        instanceId={instanceId} onOpenAgent={openAgent} /></Suspense>
+        : bindingError ? <p role="alert" className="p-6 text-sm text-[var(--cx-red)]">{bindingError}</p>
         : view === 'contextos' ? <EngineeringContextView engineering={engineering} workspace={workspace} onBackToMain={returnToConsole} />
             : view === 'files' ? <WorkspaceFilesPage workspace={workspace} onBackToMain={returnToConsole} />
               : view === 'diagnostics' ? <RuntimeDiagnosticsWorkspace workspace={workspace} connectionState={{ live: engineering.connected, reconnecting: engineering.reconnecting, attemptCount: 0 }} onBackToMain={returnToConsole} />
                 : view === 'history' ? <LegacyRunHistory workspace={workspace} onBackToMain={returnToConsole} />
                   : view === 'bench' && globalBenchObserverEnabled ? <BenchPanel enabled bench={bench} />
                     : <MissionControlView workspace={workspace} binding={engineering} role={role} />}
+      {view==='dispatch' && agentOpenError && <p role="alert" className="px-5 py-2 text-sm text-[var(--cx-red)]">{agentOpenError}</p>}
       {settingsError && <p role="alert" className="border-t border-[var(--cx-line)] bg-[#fbfaf5] px-5 py-2 text-sm text-[var(--cx-red)]">{settingsError}</p>}
       <Suspense fallback={<p role="status" className="border-t border-[var(--cx-line)] bg-[#fbfaf5] px-5 py-2 text-xs text-[var(--cx-ink-dim)]">正在载入系统配置…</p>}>
         {settingsOpen && <SettingsModal isOpen settings={settings} onClose={() => setSettingsOpen(false)} onSave={async (updates) => {

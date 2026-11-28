@@ -966,6 +966,13 @@
       min-width: 1180px;
       overflow: visible !important;
     }
+
+    /* The project graph reflows against its actual iframe or canvas viewport. */
+    html:has([data-dispatch-page]),
+    body:has([data-dispatch-page]),
+    #root:has([data-dispatch-page]) {
+      min-width: 0;
+    }
   }
 
   /* Cyberpunk Button Classes - Opt-in Only */

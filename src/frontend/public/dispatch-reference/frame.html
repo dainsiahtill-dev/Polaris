@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>原版交互预览</title>
+  <style>html, body, iframe { display: block; width: 100%; height: 100%; margin: 0; border: 0; }</style>
+</head>
+<body>
+  <iframe title="原版预览内容" sandbox="allow-scripts" referrerpolicy="no-referrer" credentialless></iframe>
+  <script>
+    // Only an opaque frame embedded by this app can receive the verified document.
+    if (window.origin === 'null' && window.parent !== window) {
+      function receive(event) {
+        if (event.source !== window.parent || event.origin !== window.location.origin) return;
+        if (event.data?.type !== 'polaris.dispatch-reference.open' || typeof event.data.html !== 'string') return;
+        window.removeEventListener('message', receive);
+        // Inline srcdoc inherits this host's offline policy. Its own HTTP navigations are also blocked by frame-src.
+        document.querySelector('iframe').srcdoc = event.data.html;
+      }
+      window.addEventListener('message', receive);
+      window.parent.postMessage('polaris.dispatch-reference.ready', window.location.origin);
+    }
+  </script>
+</body>
+</html>

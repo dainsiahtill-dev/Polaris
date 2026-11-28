@@ -64,7 +64,7 @@ def test_other_roles_stay_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda _role: _slots(("primary", "primary-model"), ("secondary", "secondary-model")),
     )
     for role in ("qa", "pm", "chief_engineer"):
-        assert _native_bindings(role) == ()
+        assert _native_bindings(role) == (("primary", "primary-model"),)
 
 
 def test_single_binding_director_stays_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:

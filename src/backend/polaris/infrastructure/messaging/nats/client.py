@@ -42,7 +42,10 @@ class NATSPayloadTooLargeError(RuntimeError):
 
 
 def _sanitize_server_url(raw: Any) -> str:
-    text = str(raw or "").strip()
+    # nats-py exposes connected_url as a urllib ParseResult. Its string
+    # representation retains userinfo and is not a URL that can be sanitized.
+    get_url = getattr(raw, "geturl", None)
+    text = str(get_url() if callable(get_url) else raw or "").strip()
     if not text:
         return ""
     parsed = urlparse(text)
@@ -669,11 +672,14 @@ class NATSClient:
         if not self._nc or not self._nc.connected_url:
             return None
 
+        server = getattr(self._nc, "_server_info", {}) or {}
         return {
             "server_url": _sanitize_server_url(self._nc.connected_url),
             "client_id": self._nc.client_id,
             "max_payload": self._nc.max_payload,
             "connected": self.is_connected,
+            "server_id": server.get("server_id"),
+            "cluster": server.get("cluster"),
         }
 
 

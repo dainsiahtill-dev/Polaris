@@ -115,7 +115,8 @@ def _runtime_event_affects_status(payload: dict[str, Any]) -> bool:
     channel = _canonical_event_kind(payload.get("channel"))
     kind = _canonical_event_kind(payload.get("kind"))
     if channel.startswith("status."):
-        return True
+        # These channels carry dedicated, non-run projections.
+        return channel not in {"status.work_plan", "status.capacity"}
 
     if kind == "task_runtime_execution":
         return channel.startswith("event.factory:") and (

@@ -140,6 +140,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     nats_settings = getattr(app.state.settings, "nats", None)
     nats_enabled = bool(getattr(nats_settings, "enabled", True))
+    runtime_stream_ready = False
     nats_required = bool(getattr(nats_settings, "required", True))
     if nats_enabled:
         from nats.errors import Error as NATSError
@@ -164,6 +165,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             if not await JetStreamAdmin(nats_client).ensure_stream_exists():
                 raise RuntimeError("managed NATS client runtime stream is unavailable")
             _startup_phase_completed("nats.ensure_runtime_stream", phase_started_at)
+            runtime_stream_ready = True
         except (OSError, RuntimeError, ValueError, NATSError) as exc:
             log_method = logger.critical if nats_required else logger.warning
             log_method(
@@ -254,6 +256,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             configure_managed_process_receipt_owner()
             configure_project_verification_clients()
 
+        engineering = getattr(app.state, "engineering_run_service", None)
+        if runtime_stream_ready and engineering is not None:
+            await engineering.start_capacity_realtime()
         yield
     finally:
         engineering_shutdown_error: BaseException | None = None

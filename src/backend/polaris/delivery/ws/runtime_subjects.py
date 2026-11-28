@@ -12,6 +12,8 @@ V2_CHANNEL_TO_SUBJECT: dict[str, str] = {
     "status.snapshot": "status.snapshot",
     "status.resident": "status.resident",
     "status.instances": "status.instances",
+    "status.work_plan": "status.work_plan",
+    "status.capacity": "status.capacity",
 }
 
 

@@ -15,8 +15,10 @@ from fastapi.responses import JSONResponse, Response
 from polaris.bootstrap.config import Settings
 from polaris.bootstrap.engineering_runtime import (
     engineering_error_status,
+    engineering_limits,
     get_engineering_service,
     observe_engineering_run,
+    resolve_engineering_profile,
     start_engineering_run,
 )
 from polaris.cells.roles.runtime.internal.engineering_session import EngineeringSessionStore
@@ -48,6 +50,103 @@ class EngineeringRunActionRequest(BaseModel):
 
     model_config = {"extra": "forbid"}
     workspace: str | None = None
+
+
+class WorkPlanFromGoalRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    workspace: str = Field(min_length=1)
+    request_key: str = Field(min_length=1)
+    project: str = Field(min_length=1)
+    goal: str = Field(min_length=1)
+    materials: tuple[str, ...] = ()
+
+
+class WorkPlanPublishRequest(BaseModel):
+    """Explicit project plan. This body does not start a direct engineering run."""
+
+    model_config = {"extra": "forbid"}
+    workspace: str = Field(min_length=1)
+    request_key: str = Field(min_length=1)
+    plan: dict[str, Any]
+
+
+class WorkClaimRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    workspace: str = Field(min_length=1)
+    task_id: str = Field(min_length=1)
+    agent_id: str = Field(min_length=1)
+    pool_id: str = Field(min_length=1)
+    slots: int | None = Field(default=None, ge=1, le=256)
+    attempt_id: str = Field(min_length=1)
+    capability: str | None = None
+    permission: str | None = None
+    device: str | None = None
+    subscription_remainder: int | None = None
+    subscription_observed: bool = False
+
+
+class WorkEvidenceItem(BaseModel):
+    model_config = {"extra": "forbid"}
+    kind: Literal["command", "artifact", "observation"]
+    ref: str = Field(min_length=1)
+
+
+class WorkSubmitRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    workspace: str = Field(min_length=1)
+    candidate_sha256: str = Field(min_length=64, max_length=64)
+    evidence: tuple[WorkEvidenceItem, ...] = Field(min_length=1)
+
+
+class WorkFindingItem(BaseModel):
+    model_config = {"extra": "forbid"}
+    criterion_id: str = Field(min_length=1)
+    deed_ref: str = Field(min_length=1)
+
+
+class WorkVerdictRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    workspace: str = Field(min_length=1)
+    approved: bool
+    findings: tuple[WorkFindingItem, ...] = ()
+    located_task_ids: tuple[str, ...] = ()
+    reviewed_candidate_sha256: str | None = None
+
+
+class WorkReconcileRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    workspace: str = Field(min_length=1)
+    observation: Literal["no_effect", "unknown", "release_unknown"]
+
+
+class WorkReopenRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    workspace: str = Field(min_length=1)
+
+
+class WorkDispatchReadyRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    workspace: str = Field(min_length=1)
+
+
+class WorkWorkerTargetRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    workspace: str = Field(min_length=1)
+    worker_instance: str = Field(min_length=1)
+
+
+class WorkWorkerAcceptRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    workspace: str = Field(min_length=1)
+    parent_instance: str = Field(min_length=1)
+    plan_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    attempt_id: str = Field(min_length=1)
+
+
+class WorkIndependentQARequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    workspace: str = Field(min_length=1)
+    session_id: str = Field(min_length=1)
 
 
 def _bound(request: Request, body_workspace: str | None = None) -> tuple[EngineeringRunService, Settings, Path]:
@@ -226,6 +325,207 @@ async def resume_run(
         return await _read_response(request, lambda owner, bound: observe_engineering_run(owner, session_id, bound))
     except (KeyError, OSError, ValueError, RuntimeError) as error:
         raise _error(error) from error
+
+
+@router.get("/work-plans")
+async def get_work_plan(
+    request: Request, plan_sha256: str | None = None, request_key: str | None = None
+) -> JSONResponse:
+    """Initial project snapshot. Live updates stay on the engineering event rail."""
+
+    def read(service: EngineeringRunService, workspace: Path) -> dict[str, Any]:
+        return service.work_plan_view(workspace=workspace, plan_sha256=plan_sha256, request_key=request_key)
+
+    try:
+        return await _read_response(request, read)
+    except (KeyError, OSError, ValueError, RuntimeError, PermissionError) as error:
+        raise _error(error) from error
+
+
+@router.post("/work-plans/from-goal")
+async def post_work_plan_from_goal(payload: WorkPlanFromGoalRequest, request: Request) -> JSONResponse:
+    try:
+        owner, settings, workspace = _bound(request, payload.workspace)
+        result = await owner.author_work_plan(
+            workspace=workspace,
+            request_key=payload.request_key,
+            project=payload.project,
+            goal=payload.goal,
+            materials=payload.materials,
+            limits=engineering_limits(settings),
+        )
+        return JSONResponse(result)
+    except (KeyError, OSError, ValueError, RuntimeError, PermissionError) as error:
+        evidence = getattr(error, "evidence", None)
+        if isinstance(error, ValueError) and isinstance(evidence, dict):
+            raise HTTPException(status_code=422, detail=evidence) from error
+        raise _error(error) from error
+
+
+async def _work_plan_command(
+    request: Request,
+    payload: WorkPlanPublishRequest
+    | WorkClaimRequest
+    | WorkSubmitRequest
+    | WorkVerdictRequest
+    | WorkReconcileRequest
+    | WorkReopenRequest
+    | WorkIndependentQARequest,
+    select: Callable[[EngineeringRunService], Callable[..., dict[str, Any]]],
+    **identity: str,
+) -> JSONResponse:
+    """Validate the host binding, then execute and encode once on the bounded IO pool."""
+    try:
+        service, _settings, workspace = _bound(request, payload.workspace)
+        service.bind_publication_loop()
+
+        def execute() -> JSONResponse:
+            arguments = payload.model_dump(mode="json", exclude={"workspace"})
+            result = select(service)(workspace=workspace, **identity, **arguments)
+            return JSONResponse(result)
+
+        return await asyncio.get_running_loop().run_in_executor(get_concurrency_manager().get_io_pool(), execute)
+    except (KeyError, OSError, ValueError, RuntimeError, PermissionError) as error:
+        raise _error(error) from error
+
+
+@router.post("/work-plans")
+async def post_work_plan(payload: WorkPlanPublishRequest, request: Request) -> JSONResponse:
+    return await _work_plan_command(request, payload, lambda owner: owner.publish_work_plan)
+
+
+@router.post("/work-plans/{plan_sha256}/claims")
+async def post_work_claim(plan_sha256: str, payload: WorkClaimRequest, request: Request) -> JSONResponse:
+    return await _work_plan_command(request, payload, lambda owner: owner.claim_work, plan_sha256=plan_sha256)
+
+
+@router.post("/work-plans/{plan_sha256}/attempts/{attempt_id}/submission")
+async def post_work_submission(
+    plan_sha256: str, attempt_id: str, payload: WorkSubmitRequest, request: Request
+) -> JSONResponse:
+    return await _work_plan_command(
+        request, payload, lambda owner: owner.submit_work, plan_sha256=plan_sha256, attempt_id=attempt_id
+    )
+
+
+@router.post("/work-plans/{plan_sha256}/attempts/{attempt_id}/verdict")
+async def post_work_verdict(
+    plan_sha256: str, attempt_id: str, payload: WorkVerdictRequest, request: Request
+) -> JSONResponse:
+    return await _work_plan_command(
+        request, payload, lambda owner: owner.judge_work, plan_sha256=plan_sha256, attempt_id=attempt_id
+    )
+
+
+@router.post("/work-plans/{plan_sha256}/attempts/{attempt_id}/reconcile")
+async def post_work_reconcile(
+    plan_sha256: str, attempt_id: str, payload: WorkReconcileRequest, request: Request
+) -> JSONResponse:
+    return await _work_plan_command(
+        request, payload, lambda owner: owner.reconcile_work_attempt, plan_sha256=plan_sha256, attempt_id=attempt_id
+    )
+
+
+@router.post("/work-plans/{plan_sha256}/dispatch-ready")
+async def post_dispatch_ready(plan_sha256: str, payload: WorkDispatchReadyRequest, request: Request) -> JSONResponse:
+    from polaris.delivery.engineering_worker_peer import local_worker_instance, resolve_worker_peer, send_to_worker
+
+    try:
+        owner, settings, workspace = _bound(request, payload.workspace)
+        result = await owner.dispatch_ready_work(
+            workspace=workspace, plan_sha256=plan_sha256, local_instance=local_worker_instance,
+            resolve_profile=lambda profile: resolve_engineering_profile(settings, workspace, profile),
+            limits=engineering_limits(settings), resolve_peer=resolve_worker_peer, send_to_worker=send_to_worker,
+        )
+        return JSONResponse(result)
+    except (KeyError, OSError, ValueError, RuntimeError, PermissionError) as error:
+        raise _error(error) from error
+
+
+async def _work_worker_response(
+    request: Request, workspace_name: str, plan_sha256: str, attempt_id: str, peer_instance: str,
+    action: Literal["dispatch", "accept", "observe"],
+) -> JSONResponse:
+    try:
+        owner, settings, workspace = _bound(request, workspace_name)
+        from polaris.delivery.engineering_worker_peer import local_worker_instance, resolve_worker_peer, send_to_worker
+
+        local = await asyncio.get_running_loop().run_in_executor(
+            get_concurrency_manager().get_io_pool(), local_worker_instance, workspace
+        )
+        parent, worker = (peer_instance, local) if action == "accept" else (local, peer_instance)
+        if action == "observe":
+            result = await owner.observe_work_worker(
+                workspace=workspace, parent_instance=parent, worker_instance=worker,
+                plan_sha256=plan_sha256, attempt_id=attempt_id, resolve_peer=resolve_worker_peer,
+            )
+        else:
+            profile = owner.work_worker_profile(parent, worker)
+            scope = resolve_engineering_profile(settings, workspace, profile)
+            limits = engineering_limits(settings)
+            if action == "accept":
+                result = await owner.accept_work_worker(
+                    workspace=workspace, parent_instance=parent, worker_instance=worker, plan_sha256=plan_sha256,
+                    attempt_id=attempt_id, resolve_peer=resolve_worker_peer, scope=scope, limits=limits,
+                )
+            else:
+                result = await owner.dispatch_work_worker(
+                    workspace=workspace, parent_instance=parent, worker_instance=worker, plan_sha256=plan_sha256,
+                    attempt_id=attempt_id, resolve_peer=resolve_worker_peer, scope=scope, limits=limits, send_to_worker=send_to_worker,
+                )
+        return JSONResponse(result)
+    except (KeyError, OSError, ValueError, RuntimeError, PermissionError) as error:
+        raise _error(error) from error
+
+
+@router.post("/work-plans/{plan_sha256}/attempts/{attempt_id}/dispatch-worker")
+async def post_dispatch_worker(
+    plan_sha256: str, attempt_id: str, payload: WorkWorkerTargetRequest, request: Request
+) -> JSONResponse:
+    return await _work_worker_response(request, payload.workspace, plan_sha256, attempt_id, payload.worker_instance, "dispatch")
+
+
+@router.post("/work-plans/{plan_sha256}/attempts/{attempt_id}/observe-worker")
+async def post_observe_worker(
+    plan_sha256: str, attempt_id: str, payload: WorkWorkerTargetRequest, request: Request
+) -> JSONResponse:
+    return await _work_worker_response(request, payload.workspace, plan_sha256, attempt_id, payload.worker_instance, "observe")
+
+
+@router.post("/runs/accept-worker")
+async def post_accept_worker(payload: WorkWorkerAcceptRequest, request: Request) -> JSONResponse:
+    return await _work_worker_response(request, payload.workspace, payload.plan_sha256, payload.attempt_id, payload.parent_instance, "accept")
+
+
+@router.get("/work-plans/{plan_sha256}/attempts/{attempt_id}/qa-request")
+async def get_independent_qa_request(plan_sha256: str, attempt_id: str, request: Request) -> JSONResponse:
+    try:
+        return await _read_response(
+            request,
+            lambda owner, workspace: owner.work_plan_qa_request(
+                workspace=workspace, plan_sha256=plan_sha256, attempt_id=attempt_id
+            ),
+        )
+    except (KeyError, OSError, ValueError, RuntimeError, PermissionError) as error:
+        raise _error(error) from error
+
+
+@router.post("/work-plans/{plan_sha256}/attempts/{attempt_id}/independent-qa")
+async def post_independent_work_qa(
+    plan_sha256: str, attempt_id: str, payload: WorkIndependentQARequest, request: Request
+) -> JSONResponse:
+    return await _work_plan_command(
+        request, payload, lambda owner: owner.bind_work_plan_qa, plan_sha256=plan_sha256, attempt_id=attempt_id
+    )
+
+
+@router.post("/work-plans/{plan_sha256}/tasks/{task_id}/reopen")
+async def post_work_reopen(
+    plan_sha256: str, task_id: str, payload: WorkReopenRequest, request: Request
+) -> JSONResponse:
+    return await _work_plan_command(
+        request, payload, lambda owner: owner.reopen_work_task, plan_sha256=plan_sha256, task_id=task_id
+    )
 
 
 router.include_router(research_exchange_router)

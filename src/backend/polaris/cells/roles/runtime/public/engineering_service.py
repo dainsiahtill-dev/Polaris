@@ -11,7 +11,7 @@ import os
 import re
 import subprocess
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from contextvars import ContextVar
 from dataclasses import asdict, replace
@@ -21,6 +21,9 @@ from typing import Any, Literal, cast
 
 from polaris.cells.roles.runtime.internal.engineering_acceptance import (
     extract_goal_clauses,
+)
+from polaris.cells.roles.runtime.internal.engineering_capacity_admission import (
+    EngineeringCapacityAdmission as EngineeringCapacityAdmission,
 )
 from polaris.cells.roles.runtime.internal.engineering_io import run_owned_io as _observe_in_io
 from polaris.cells.roles.runtime.internal.engineering_lessons import (
@@ -128,6 +131,8 @@ def _native_bindings(role: str) -> tuple[tuple[str, str], ...]:
     model = str(model or "").strip()
     if not provider_id or not model:
         return ()
+    if role != "director":
+        return ((provider_id, model),)
     bindings: list[tuple[str, str]] = [(provider_id, model)]
     try:
         candidates = get_role_binding_candidates(role)
@@ -169,6 +174,9 @@ def _native_client(
     remaining = max(0.001, limits.deadline - time.time()) if limits.deadline is not None else float("inf")
     entries: list[tuple[Any, ProviderConfig]] = []
     bindings = _native_bindings(role)
+    if role in {"qa", "pm", "chief_engineer"} and not bindings:
+        label = {"qa": "QA", "pm": "PM", "chief_engineer": "Chief Engineer"}[role]
+        raise ValueError(f"no current {label} provider and model binding")
     if qualified_bindings is not None:
         if not qualified_bindings or any(binding not in bindings for binding in qualified_bindings):
             raise ValueError("Qualified binding is outside the current configured role bindings")
@@ -262,6 +270,7 @@ class EngineeringRunService:
         counterexample_refs: tuple[dict[str, Any], ...] = (),
         retain_verified_candidate: bool = False,
         event_publisher: Callable[[dict[str, Any]], Awaitable[bool]] | None = None,
+        capacity_admission: EngineeringCapacityAdmission | None = None,
     ) -> None:
         self.workspace = Path(workspace).resolve(strict=True)
         if not self.workspace.is_dir():
@@ -270,7 +279,10 @@ class EngineeringRunService:
         # create a database or lock in this workspace.
         resolve_workspace_runtime_identity(str(self.workspace))
         self._event_publisher = event_publisher
+        self._dispatch_ready_lock = asyncio.Lock()
+        self._capacity_admission = capacity_admission
         self._publication_loop: asyncio.AbstractEventLoop | None = None
+        self.bind_publication_loop()
         self._publication_tail: asyncio.Task[None] | None = None
         self._publication_error: str | None = None
         self._native_observation_error: str | None = None
@@ -452,14 +464,37 @@ class EngineeringRunService:
         """Report an observed transport gap, without changing execution facts."""
         return self._publication_error or self.store.event_delivery_error
 
+    async def start_capacity_realtime(self) -> None:
+        """Start this workspace's aggregate relay after the managed JetStream is ready."""
+        self.bind_publication_loop()
+        if self._capacity_admission is not None and self._event_publisher is not None:
+            await self._capacity_admission.start_realtime(workspace=self.workspace, publisher=self._event_publisher)
+
+    def bind_publication_loop(self) -> None:
+        """Bind a managed publisher to its host before synchronous commands enter the IO pool."""
+        if self._event_publisher is not None and (self._publication_loop is None or self._publication_loop.is_closed()):
+            with contextlib.suppress(RuntimeError):
+                self._publication_loop = asyncio.get_running_loop()
+
     def _committed_events(self, events: tuple[dict[str, Any], ...]) -> None:
         if self._event_publisher is None:
             return
+        if self._capacity_admission is not None and self._capacity_admission.defer(
+            lambda: self._committed_events(events)
+        ):
+            return
+        self.bind_publication_loop()
         loop = self._publication_loop
         if loop is None or loop.is_closed():
             self._publication_error = "Engineering event publication unavailable: no active host event loop"
             logger.error(self._publication_error)
             return
+        for event in events:
+            if event["kind"] == "work_plan.changed" and "view" in event["payload"]:
+                from polaris.cells.roles.runtime.internal.engineering_work_plan import work_plan_event_payload
+
+                view = self._project_work_result(event["payload"]["view"])
+                event["payload"] = work_plan_event_payload(view)
         loop.call_soon_threadsafe(self._queue_committed_events, events)
 
     def _queue_committed_events(self, events: tuple[dict[str, Any], ...]) -> None:
@@ -474,9 +509,11 @@ class EngineeringRunService:
                     if not await self._event_publisher(event):
                         raise RuntimeError("publisher did not acknowledge the committed event")
                 except Exception as error:  # noqa: BLE001 - publication cannot replay a committed execution effect.
-                    self._publication_error = (
-                        f"Engineering event publication failed at {event['session_id']}:{event['seq']}: {error}"
-                    )
+                    if event["kind"] == "work_plan.changed":
+                        identity = f"{event['payload']['plan_sha256']}:{event['payload']['revision']}"
+                    else:
+                        identity = f"{event['session_id']}:{event['seq']}"
+                    self._publication_error = f"Engineering event publication failed at {identity}: {error}"
                     logger.error(self._publication_error)
 
         self._publication_tail = asyncio.create_task(publish(), name="engineering-event-publication")
@@ -778,6 +815,478 @@ class EngineeringRunService:
 
         return {"session_id": session_id, "workspace": str(self.workspace), "research": bind_research(bound)}
 
+    async def author_work_plan(
+        self, *, workspace: Path, request_key: str, project: str, goal: str, materials: Sequence[str], limits: RunLimits
+    ) -> dict[str, Any]:
+        """Request bounded PM and Chief Engineer authoring with this workspace's host policy."""
+        from polaris.cells.roles.runtime.internal.engineering_work_planning import author_work_plan
+
+        self._assert_workspace(workspace)
+        self.bind_publication_loop()
+        return await author_work_plan(
+            self,
+            workspace=workspace,
+            request_key=request_key,
+            project=project,
+            goal=goal,
+            materials=materials,
+            limits=limits,
+        )
+
+    def publish_work_plan(self, *, workspace: Path, request_key: str, plan: dict[str, Any]) -> dict[str, Any]:
+        """Publish one CE plan into this workspace. Direct runs do not call this."""
+        self._assert_workspace(workspace)
+        from polaris.cells.roles.runtime.internal.engineering_work_plan import publish_work_plan
+
+        with self.store.acquire_workspace(self.workspace):
+            return self._project_work_result(publish_work_plan(self.store, request_key, plan))
+
+    def publish_goal(
+        self,
+        *,
+        workspace: Path,
+        request_key: str,
+        project: str,
+        goal: str,
+        materials: list[str],
+        completion_criteria: list[dict[str, str]],
+        unknowns: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Compile one natural-language goal into a version and publish that version."""
+        self._assert_workspace(workspace)
+        from polaris.cells.roles.runtime.internal.engineering_work_plan import (
+            compile_customer_goal,
+            publish_work_plan,
+        )
+
+        plan = compile_customer_goal(
+            project=project,
+            goal=goal,
+            materials=materials,
+            completion_criteria=completion_criteria,
+            unknowns=tuple(unknowns or ()),
+        )
+        with self.store.acquire_workspace(self.workspace):
+            return self._project_work_result(publish_work_plan(self.store, request_key, plan))
+
+    def revise_work_plan(
+        self,
+        *,
+        workspace: Path,
+        base_plan_sha256: str,
+        request_key: str,
+        replacements: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Publish a new version that replaces only the named tasks."""
+        self._assert_workspace(workspace)
+        from polaris.cells.roles.runtime.internal.engineering_work_plan import (
+            load_work_document,
+            publish_work_plan,
+            revise_affected_plan,
+        )
+
+        with self.store.acquire_workspace(self.workspace):
+            document = load_work_document(self.store, base_plan_sha256)
+            revised = revise_affected_plan(document, replacements)
+            return self._project_work_result(publish_work_plan(self.store, request_key, revised))
+
+    def work_plan_view(
+        self, *, workspace: Path, plan_sha256: str | None = None, request_key: str | None = None
+    ) -> dict[str, Any]:
+        """Read which work is ready, which work waits, and which plan version says so.
+
+        A direct run holds the writer flock until it ends. This snapshot must stay
+        readable for the project console, the same way ``observe`` reads a run.
+        """
+        self._assert_workspace(workspace)
+        from polaris.cells.roles.runtime.internal.engineering_work_plan import load_work_view
+
+        return self._project_work_result(load_work_view(self.store, plan_sha256=plan_sha256, request_key=request_key))
+
+    def claim_work(
+        self,
+        *,
+        workspace: Path,
+        plan_sha256: str,
+        task_id: str,
+        agent_id: str,
+        pool_id: str,
+        slots: int | None = None,
+        attempt_id: str,
+        capability: str | None = None,
+        permission: str | None = None,
+        device: str | None = None,
+        subscription_remainder: int | None = None,
+        subscription_observed: bool = False,
+    ) -> dict[str, Any]:
+        self._assert_workspace(workspace)
+        from polaris.cells.roles.runtime.internal.engineering_ready_dispatch import current_delegated_claim
+        from polaris.cells.roles.runtime.internal.engineering_work_plan import claim_work, work_attempt_status
+
+        delegated = current_delegated_claim()
+        auto = None
+        if delegated is not None:
+            if not delegated.auto_claim or delegated.parent_workspace != str(self.workspace) or delegated.agent_id != agent_id or delegated.pool_id != pool_id or self._capacity_admission is None:
+                raise PermissionError("claim requires its original managed worker delegation")
+            auto = {"parent_instance": delegated.parent_instance, "worker_instance": delegated.worker_instance}
+
+        def apply(canonical_pool: str, host_limit: int | None) -> dict[str, Any]:
+            return claim_work(
+                self.store,
+                plan_sha256=plan_sha256,
+                task_id=task_id,
+                agent_id=agent_id,
+                pool_id=canonical_pool,
+                slots=slots,
+                attempt_id=attempt_id,
+                workspace=str(self.workspace),
+                capability=capability,
+                permission=permission,
+                device=device,
+                subscription_remainder=subscription_remainder if host_limit is None else None,
+                subscription_observed=subscription_observed if host_limit is None else False,
+                host_limit=host_limit, auto_dispatch=auto,
+            )
+
+        with self.store.acquire_workspace(self.workspace):
+            admission = self._capacity_admission
+            if admission is None:
+                result = apply(pool_id, None)
+            else:
+                observe = partial(work_attempt_status, self.store, plan_sha256=plan_sha256, attempt_id=attempt_id)
+                result = admission.claim(
+                    apply,
+                    observe,
+                    workspace=self.workspace,
+                    plan_sha256=plan_sha256,
+                    task_id=task_id,
+                    agent_id=agent_id,
+                    pool_id=pool_id,
+                    attempt_id=attempt_id,
+                    exclusive_worker=delegated.worker_workspace if delegated is not None else None,
+                )
+            return self._project_work_result(result)
+
+    def submit_work(
+        self, *, workspace: Path, plan_sha256: str, attempt_id: str, candidate_sha256: str, evidence: list[dict[str, str]]
+    ) -> dict[str, Any]:
+        self._assert_workspace(workspace)
+        with self.store.acquire_workspace(self.workspace):
+            return self._submit_work_locked(plan_sha256=plan_sha256, attempt_id=attempt_id,
+                                            candidate_sha256=candidate_sha256, evidence=evidence)
+
+    def _submit_work_locked(
+        self, *, plan_sha256: str, attempt_id: str, candidate_sha256: str, evidence: list[dict[str, str]]
+    ) -> dict[str, Any]:
+        """Settle an exact submission while its caller owns the workspace writer."""
+        from polaris.cells.roles.runtime.internal.engineering_work_plan import submit_work, work_attempt_status
+        from polaris.cells.roles.runtime.internal.engineering_work_worker import require_worker_settled
+
+        require_worker_settled(self.store, plan_sha256, attempt_id)
+        apply = partial(submit_work, self.store, plan_sha256=plan_sha256, attempt_id=attempt_id,
+                        candidate_sha256=candidate_sha256, evidence=evidence)
+        admission = self._capacity_admission
+        if admission is None:
+            result = apply()
+        else:
+            observe = partial(work_attempt_status, self.store, plan_sha256=plan_sha256, attempt_id=attempt_id)
+            result = admission.submit(apply, observe, workspace=self.workspace, plan_sha256=plan_sha256, attempt_id=attempt_id)
+        return self._project_work_result(result)
+
+    def judge_work(
+        self,
+        *,
+        workspace: Path,
+        plan_sha256: str,
+        attempt_id: str,
+        approved: bool,
+        findings: list[dict[str, str]] | None = None,
+        located_task_ids: list[str] | None = None,
+        reviewed_candidate_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        self._assert_workspace(workspace)
+        from polaris.cells.roles.runtime.internal.engineering_work_plan import judge_work
+
+        from polaris.cells.roles.runtime.internal.engineering_work_worker import require_worker_settled
+
+        with self.store.acquire_workspace(self.workspace):
+            require_worker_settled(self.store, plan_sha256, attempt_id)
+            return self._project_work_result(
+                judge_work(
+                    self.store,
+                    plan_sha256=plan_sha256,
+                    attempt_id=attempt_id,
+                    actor="operator",
+                    approved=approved,
+                    findings=tuple(findings or ()),
+                    located_task_ids=tuple(located_task_ids or ()),
+                    reviewed_candidate_sha256=reviewed_candidate_sha256,
+                )
+            )
+
+    def reconcile_work_attempt(
+        self, *, workspace: Path, plan_sha256: str, attempt_id: str, observation: str
+    ) -> dict[str, Any]:
+        self._assert_workspace(workspace)
+        from polaris.cells.roles.runtime.internal.engineering_work_plan import (
+            Observation,
+            reconcile_work_attempt,
+            work_attempt_status,
+        )
+
+        if observation not in {"no_effect", "unknown", "release_unknown"}:
+            raise ValueError("unsupported reconcile observation")
+        observed = cast(Observation, observation)
+        apply = partial(
+            reconcile_work_attempt, self.store, plan_sha256=plan_sha256, attempt_id=attempt_id, observation=observed
+        )
+        from polaris.cells.roles.runtime.internal.engineering_work_worker import require_worker_settled
+
+        with self.store.acquire_workspace(self.workspace):
+            require_worker_settled(self.store, plan_sha256, attempt_id)
+            admission = self._capacity_admission
+            if admission is None:
+                result = apply()
+            else:
+                observe = partial(work_attempt_status, self.store, plan_sha256=plan_sha256, attempt_id=attempt_id)
+                result = admission.reconcile(
+                    apply,
+                    observe,
+                    workspace=self.workspace,
+                    plan_sha256=plan_sha256,
+                    attempt_id=attempt_id,
+                    observation=observed,
+                )
+            return self._project_work_result(result)
+
+    def reopen_work_task(self, *, workspace: Path, plan_sha256: str, task_id: str) -> dict[str, Any]:
+        self._assert_workspace(workspace)
+        from polaris.cells.roles.runtime.internal.engineering_work_plan import reopen_work_task
+
+        from polaris.cells.roles.runtime.internal.engineering_work_plan import current_work_attempt
+        from polaris.cells.roles.runtime.internal.engineering_work_worker import require_worker_settled
+
+        with self.store.acquire_workspace(self.workspace):
+            current = current_work_attempt(self.store, plan_sha256, task_id)
+            if current is not None:
+                require_worker_settled(self.store, plan_sha256, current)
+            return self._project_work_result(reopen_work_task(self.store, plan_sha256=plan_sha256, task_id=task_id))
+
+    async def dispatch_ready_work(
+        self, *, workspace: Path, plan_sha256: str, local_instance: Callable[[Path], str],
+        resolve_profile: Callable[[str], PermissionScope], limits: RunLimits,
+        resolve_peer: Callable[[str], dict[str, Any]], send_to_worker: Callable[[dict[str, Any], str, str, str], Awaitable[None]],
+    ) -> dict[str, Any]:
+        from polaris.cells.roles.runtime.internal.engineering_ready_dispatch import dispatch_ready
+
+        async with self._dispatch_ready_lock:
+            return await dispatch_ready(self, workspace=workspace, plan_sha256=plan_sha256, local_instance=local_instance,
+                resolve_profile=resolve_profile, limits=limits, resolve_peer=resolve_peer, send_to_worker=send_to_worker)
+
+    def work_worker_profile(self, parent_instance: str, worker_instance: str) -> str:
+        from polaris.cells.roles.runtime.internal.engineering_work_worker import worker_grant
+
+        return worker_grant(parent_instance, worker_instance).profile_id
+
+    @staticmethod
+    def work_worker_credential_env(parent_instance: str, worker_instance: str) -> str | None:
+        from polaris.cells.roles.runtime.internal.engineering_work_worker import worker_grant
+
+        return worker_grant(parent_instance, worker_instance).credential_env
+
+    def _work_worker_bindings(self, session_id: str, role: str) -> tuple[tuple[str, str], ...] | None:
+        from polaris.cells.roles.runtime.internal.engineering_work_worker import worker_model_bindings
+
+        return worker_model_bindings(self, session_id, role)
+
+    def _role_native_client(
+        self, command: RoleRunCommand, limits: RunLimits, bindings: tuple[tuple[str, str], ...] | None
+    ) -> ResilientLLMClient:
+        options = {"qualified_bindings": bindings} if bindings is not None else {}
+        return _native_client(
+            self.workspace, limits, command.role, self._observe_native_request,
+            self.context_reference_owner_resolver(command.session_id), **options,
+        )
+
+    async def dispatch_work_worker(
+        self, *, workspace: Path, plan_sha256: str, attempt_id: str, parent_instance: str, worker_instance: str,
+        scope: PermissionScope, limits: RunLimits, resolve_peer: Callable[[str], dict[str, Any]],
+        send_to_worker: Callable[[dict[str, Any], str, str, str], Awaitable[None]],
+    ) -> dict[str, Any]:
+        from polaris.cells.roles.runtime.internal.engineering_work_worker import dispatch_worker
+
+        self._assert_workspace(workspace)
+        return await dispatch_worker(
+            self, workspace=workspace, plan_sha256=plan_sha256, attempt_id=attempt_id, parent_instance=parent_instance,
+            worker_instance=worker_instance, scope=scope, limits=limits, resolve_peer=resolve_peer, send_to_worker=send_to_worker,
+        )
+
+    async def accept_work_worker(
+        self, *, workspace: Path, plan_sha256: str, attempt_id: str, parent_instance: str, worker_instance: str,
+        scope: PermissionScope, limits: RunLimits, resolve_peer: Callable[[str], dict[str, Any]],
+    ) -> dict[str, Any]:
+        from polaris.cells.roles.runtime.internal.engineering_work_worker import accept_worker
+
+        self._assert_workspace(workspace)
+        return await accept_worker(
+            self, workspace=workspace, plan_sha256=plan_sha256, attempt_id=attempt_id, parent_instance=parent_instance,
+            worker_instance=worker_instance, scope=scope, limits=limits, resolve_peer=resolve_peer,
+        )
+
+    async def observe_work_worker(
+        self, *, workspace: Path, plan_sha256: str, attempt_id: str, parent_instance: str, worker_instance: str,
+        resolve_peer: Callable[[str], dict[str, Any]],
+    ) -> dict[str, Any]:
+        from polaris.cells.roles.runtime.internal.engineering_work_worker import observe_worker
+
+        self._assert_workspace(workspace)
+        return await observe_worker(
+            self, workspace=workspace, plan_sha256=plan_sha256, attempt_id=attempt_id, parent_instance=parent_instance,
+            worker_instance=worker_instance, resolve_peer=resolve_peer,
+        )
+
+    def work_plan_qa_request(self, *, workspace: Path, plan_sha256: str, attempt_id: str) -> dict[str, Any]:
+        from polaris.cells.roles.runtime.internal.engineering_work_plan import load_work_view, work_qa_request
+
+        self._assert_workspace(workspace)
+        return work_qa_request(load_work_view(self.store, plan_sha256=plan_sha256), attempt_id)
+
+    def _work_qa_evidence(self, request: dict[str, Any], session_id: str) -> dict[str, Any]:
+        from polaris.cells.roles.runtime.internal.engineering_acceptance import (
+            match_clause_findings,
+            normalize_clause_findings,
+            require_observed_clause_evidence,
+        )
+
+        run = self.snapshot(session_id, workspace=self.workspace)
+        if run.get("request_key") != request["request_key"] or run.get("instruction") != request["instruction"]:
+            raise ValueError("engineering run is not bound to this plan, attempt and candidate")
+        if not (
+            run.get("require_qa") is True
+            and run.get("status") == "completed"
+            and run.get("verification") == "passed"
+            and run.get("qa_verdict") == "approved"
+            and run.get("acceptance_basis") == "independent_qa"
+            and run.get("project_outcome") == "accepted"
+        ):
+            raise ValueError("current engineering verification and independent QA approval are required")
+        events = self.store.load_events(session_id)
+        decision = next((e for e in reversed(events) if e["kind"] == "qa_review_completed" and e["role"] == "qa"), None)
+        if decision is None or decision["payload"].get("verdict") != "approved":
+            raise ValueError("missing approved native QA decision")
+        verdict = decision["payload"]
+        by_seq = {e["seq"]: e for e in events}
+        report = by_seq.get(verdict.get("report_event_seq"))
+        frame = by_seq.get(verdict.get("frame_seq"))
+        if not (
+            frame
+            and frame["role"] == "qa"
+            and frame["kind"] == "role_started"
+            and report
+            and frame["seq"] < report["seq"] < decision["seq"]
+            and report["role"] == "qa"
+            and report["kind"] == "tool_observed"
+        ):
+            raise ValueError("missing independent QA report frame")
+        observed = report["payload"]
+        if not (
+            observed.get("tool") == "report_review"
+            and observed.get("ok") is True
+            and not observed.get("interrupted")
+            and observed.get("call_id")
+            and observed["call_id"] == verdict.get("report_call_id")
+            and observed.get("turn_seq") == verdict.get("report_turn_seq")
+        ):
+            raise ValueError("native QA report identity is unverified")
+        content = observed.get("content")
+        arguments = json.loads(content) if isinstance(content, str) else None
+        if not isinstance(arguments, dict) or arguments.get("approved") is not True:
+            raise ValueError("native QA report did not approve the candidate")
+        findings = normalize_clause_findings(arguments.get("clause_findings"))
+        clauses = [item["clause"] for item in request["criteria"]]
+        coverage = match_clause_findings(clauses, findings)
+        if any(coverage.matched.get(clause) != {"pass"} for clause in clauses):
+            raise ValueError("independent QA has not passed every frozen plan criterion")
+        require_observed_clause_evidence(
+            findings, events=events, checks=run["checks"], frame_seq=frame["seq"], report_turn_seq=observed["turn_seq"]
+        )
+        review = verdict.get("input_binding")
+        if not isinstance(review, dict):
+            raise ValueError("missing independent QA input binding")
+        verified = by_seq.get(review.get("verification_seq"))
+        if not verified or verified["kind"] != "verification_completed":
+            raise ValueError("missing host verification for the reviewed candidate")
+        binding = verified["payload"].get("input_binding")
+        if not isinstance(binding, dict):
+            raise ValueError("missing host verification binding")
+        manifest = binding.get("result_manifest")
+        if not isinstance(manifest, dict) or manifest != review.get("inputs"):
+            raise ValueError("verification manifest does not match the QA input binding")
+        digest = request["candidate_sha256"]
+        checkpoint = binding.get("verified_checkpoint")
+        checkpoint_matches = (
+            isinstance(checkpoint, dict)
+            and checkpoint.get("status") == "available"
+            and checkpoint.get("sha256") == digest
+        )
+        artifact_matches = len(request["candidate_artifacts"]) == 1 and any(
+            isinstance(entry := manifest.get(str(self.workspace / path)), dict) and entry.get("sha256") == digest
+            for path in request["candidate_artifacts"]
+        )
+        if not checkpoint_matches and not artifact_matches:
+            raise ValueError(
+                "candidate digest requires the verified checkpoint or a shared workspace: artifact from both submissions"
+            )
+        return {
+            "source": "engineering_run",
+            "session_id": session_id,
+            "review_event_seq": decision["seq"],
+            "candidate_sha256": digest,
+            "report_call_id": observed["call_id"],
+            "verification_seq": verified["seq"],
+        }
+
+    def _project_work_result(self, result: dict[str, Any]) -> dict[str, Any]:
+        from polaris.cells.roles.runtime.internal.engineering_work_plan import work_qa_request
+        from polaris.cells.roles.runtime.internal.engineering_work_planning import attach_plan_authoring
+        from polaris.cells.roles.runtime.internal.engineering_work_worker import attach_worker_runs
+
+        view = attach_plan_authoring(self.store, result.get("view", result))
+        attach_worker_runs(self.store, view)
+        if self._capacity_admission is not None:
+            self._capacity_admission.project(view, workspace=self.workspace)
+        acceptance = view.get("acceptance") or {}
+        qa = acceptance.get("independent_qa") or {}
+        if qa.get("source") != "engineering_run" or not qa.get("session_id"):
+            return result
+        try:
+            task = next(item for item in view["tasks"] if item["id"] == acceptance["task_id"])
+            request = work_qa_request(view, task["attempt_id"])
+            observed = self._work_qa_evidence(request, qa["session_id"])
+            if any(qa.get(key) != value for key, value in observed.items()):
+                raise ValueError("recorded independent QA reference is no longer current")
+        except (KeyError, OSError, ValueError, RuntimeError, PermissionError) as error:
+            qa.update(status="stale", reason=str(error))
+            view["product_outcome"] = "unverified"
+        else:
+            qa.update(status="verified", reason=None)
+            view["product_outcome"] = "accepted"
+        return result
+
+    def bind_work_plan_qa(
+        self, *, workspace: Path, plan_sha256: str, attempt_id: str, session_id: str
+    ) -> dict[str, Any]:
+        from polaris.cells.roles.runtime.internal.engineering_work_plan import bind_work_qa
+
+        self._assert_workspace(workspace)
+        from polaris.cells.roles.runtime.internal.engineering_work_worker import require_worker_settled
+
+        with self.store.acquire_workspace(self.workspace):
+            require_worker_settled(self.store, plan_sha256, attempt_id)
+            request = self.work_plan_qa_request(workspace=workspace, plan_sha256=plan_sha256, attempt_id=attempt_id)
+            evidence = self._work_qa_evidence(request, session_id)
+            return self._project_work_result(bind_work_qa(self.store, plan_sha256, attempt_id, evidence))
+
     def request_identity(self, request_key: str, *, workspace: Path) -> dict[str, Any] | None:
         """Read committed request identity only; it carries no current verdict."""
         self._assert_workspace(workspace)
@@ -842,7 +1351,7 @@ class EngineeringRunService:
             options=options,
             context={"workspace": str(self.workspace), "engine_version": self.engine_version},
         )
-        client = self._client if self._client is not None else _native_client(self.workspace, host_limits, role)
+        client = self._client if self._client is not None and role != "qa" else _native_client(self.workspace, host_limits, role)
         if host_limits.deadline is None:
             response = await client.invoke(request)
         else:
@@ -1034,6 +1543,12 @@ class EngineeringRunService:
                 role=command.role,
                 payload={"reason": "workspace_busy", "tools_dispatched": False},
             )
+            self.store.update_run(
+                session_id,
+                status="interrupted",
+                verification="not_run",
+                text="engineering workspace already has an active writer",
+            )
             raise
         try:
             self.store.update_run(session_id, status="running")
@@ -1069,9 +1584,9 @@ class EngineeringRunService:
                 raise PermissionError("nested role exceeds its active session owner")
             if limits != host_limits or cancel is not host_cancel:
                 raise PermissionError("nested role cannot replace owner limits or cancellation")
+            bindings = self._work_worker_bindings(command.session_id, command.role)
             if command.role != original.role:
-                with contextlib.suppress(RuntimeError, ValueError, TypeError):
-                    client = _native_client(self.workspace, host_limits, command.role, self._observe_native_request, self.context_reference_owner_resolver(command.session_id))
+                client = self._role_native_client(command, host_limits, bindings)
             return await self._run_current_role(command, scope=scope, limits=limits, cancel=cancel, client=client)
         session_id = await self._start(command, scope=scope, limits=limits, request_key=None, cancel=cancel)
         return await self._await_result(session_id, cancel)
@@ -1237,6 +1752,7 @@ class EngineeringRunService:
                 and command.role == "director"
                 and command.workflow == "direct"
                 and saved_run.get("status") == "running"
+                and self._work_worker_bindings(command.session_id, command.role) is None
             ):
                 route_request = partial(self._director_route, command, saved_run, scope, limits, client, {})
             if (
@@ -1731,9 +2247,7 @@ class EngineeringRunService:
             role="director",
             payload={
                 "elapsed_s": round(time.monotonic() - planning_started, 1),
-                "advice_bytes": {
-                    role: len(str(text).encode("utf-8")) for role, text in advice.items()
-                },
+                "advice_bytes": {role: len(str(text).encode("utf-8")) for role, text in advice.items()},
             },
         )
         # 建议走 advice 通道（supplemental 尾消息），不拼进 instruction：
@@ -1769,9 +2283,7 @@ class EngineeringRunService:
                     )
                 )
                 answer_text = answer.output if isinstance(answer.output, str) else ""
-                _schemas, evidence = select_categories(
-                    catalog, task_text=str(instruction), agi_answer=answer_text
-                )
+                _schemas, evidence = select_categories(catalog, task_text=str(instruction), agi_answer=answer_text)
                 selected_categories = tuple(evidence.get("chosen_categories") or ())
                 self.store.append_event(
                     session_id,
@@ -1811,28 +2323,32 @@ class EngineeringRunService:
         Owner failures and unknown physical cleanup remain failures. A cancelled
         host waiter still waits for the existing cancellation path to finish.
         """
-        owners = tuple(self._tasks.items())
-        for session_id, _task in owners:
-            self._cancellations[session_id].set()
-        for session_id, task in owners:
-            cleanup = asyncio.create_task(self.cancel(session_id, workspace=self.workspace))
-            try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError:
-                await asyncio.shield(cleanup)
-                raise
-            if task.cancelled():
-                raise asyncio.CancelledError
-            failure = task.exception()
-            if failure is not None:
-                self._shutdown_error = failure
-        if self._retained_locks:
-            self._shutdown_error = self._shutdown_error or RuntimeError(
-                "engineering shutdown has unresolved physical cleanup; writer locks retained"
-            )
-        await self.flush_events()
-        if self._shutdown_error is not None:
-            raise self._shutdown_error
+        try:
+            owners = tuple(self._tasks.items())
+            for session_id, _task in owners:
+                self._cancellations[session_id].set()
+            for session_id, task in owners:
+                cleanup = asyncio.create_task(self.cancel(session_id, workspace=self.workspace))
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    await asyncio.shield(cleanup)
+                    raise
+                if task.cancelled():
+                    raise asyncio.CancelledError
+                failure = task.exception()
+                if failure is not None:
+                    self._shutdown_error = failure
+            if self._retained_locks:
+                self._shutdown_error = self._shutdown_error or RuntimeError(
+                    "engineering shutdown has unresolved physical cleanup; writer locks retained"
+                )
+            await self.flush_events()
+            if self._shutdown_error is not None:
+                raise self._shutdown_error
+        finally:
+            if self._capacity_admission is not None:
+                await self._capacity_admission.close_realtime()
 
     async def cancel(self, session_id: str, *, workspace: Path) -> None:
         # Stopping effects does not require certifying the candidate. In
@@ -2529,10 +3045,7 @@ class EngineeringRunService:
                 and event["payload"].get("tool") == "report_review"
                 and event["payload"].get("ok") is True
                 and not event["payload"].get("interrupted")
-                and (
-                    current_revision is None
-                    or event["payload"].get("workspace_revision") in {None, current_revision}
-                )
+                and (current_revision is None or event["payload"].get("workspace_revision") in {None, current_revision})
             ]
             if _history:
                 _verdict, _feedback, _index = interpret_review_reports(_history)
@@ -2635,8 +3148,6 @@ class EngineeringRunService:
             },
         )
         return verdict, feedback
-
-
 
     async def _watch_run_liveness(self, session_id: str) -> None:
         """卡死看门狗：运行期长时间无新事件就 fail-closed。
@@ -2775,16 +3286,10 @@ class EngineeringRunService:
         drain_reporting_error: str | None = None
         try:
             self._reconcile_context_references()
+            bindings = self._work_worker_bindings(command.session_id, command.role)
             client = (
-                self._client
-                if self._client is not None
-                else _native_client(
-                    self.workspace,
-                    limits,
-                    command.role,
-                    self._observe_native_request,
-                    self.context_reference_owner_resolver(command.session_id),
-                )
+                self._client if self._client is not None and bindings is None and command.role != "qa"
+                else self._role_native_client(command, limits, bindings)
             )
             token = self._owner.set((command, scope, limits, cancel, client))
             try:

@@ -9,6 +9,7 @@ import pytest
 from polaris.bootstrap.config import Settings
 from polaris.config.nats_config import NATSConfig
 from polaris.delivery.http.app_factory import lifespan
+from polaris.infrastructure.messaging.nats.nats_types import JetStreamConstants
 
 
 def _make_app(settings: Settings) -> Any:
@@ -130,7 +131,7 @@ async def test_lifespan_connects_managed_publisher_before_first_engineering_even
         async def add_stream(self, config: Any) -> None:
             assert config.name == "HP_RUNTIME"
             assert config.subjects == ["hp.runtime.>"]
-            assert config.max_age == 604800
+            assert config.max_age == JetStreamConstants.STREAM_MAX_AGE_SECONDS
             self.ready = True
             calls.append("stream_ready")
 
@@ -174,7 +175,18 @@ async def test_lifespan_connects_managed_publisher_before_first_engineering_even
     monkeypatch.setattr(engineering_events, "get_default_client", connect_client)
     monkeypatch.setattr(engineering_events, "get_default_client_snapshot", lambda: {"is_connected": connected})
     settings = Settings(workspace=tmp_path, nats=NATSConfig(enabled=True, required=True))
-    async with lifespan(_make_app(settings)):
+    app = _make_app(settings)
+
+    async def start_capacity_realtime() -> None:
+        assert client.jetstream.ready and connected
+        calls.append("capacity_ready")
+
+    async def stop_owner() -> None:
+        assert connected
+        calls.append("capacity_closed")
+
+    app.state.engineering_run_service = SimpleNamespace(start_capacity_realtime=start_capacity_realtime, shutdown=stop_owner)
+    async with lifespan(app):
         # No health request or WebSocket consumer may be needed to start the
         # producer. Exercise the actual first-event publisher and envelope.
         assert await engineering_events.publish_engineering_event(
@@ -188,14 +200,41 @@ async def test_lifespan_connects_managed_publisher_before_first_engineering_even
                 "created_at": 1.0,
             }
         )
-        assert calls == ["server_ready", "client_connected", "stream_ready", "publish"]
+        assert calls == ["server_ready", "client_connected", "stream_ready", "capacity_ready", "publish"]
         assert len(published) == 1
         envelope = published[0]["payload"]
         assert envelope["channel"] == "event.engineering"
         assert envelope["payload"]["session_id"] == "first-run"
         assert envelope["payload"]["seq"] == 1
-    assert calls[-2:] == ["client_closed", "server_cleanup"]
+    assert calls[-3:] == ["capacity_closed", "client_closed", "server_cleanup"]
     assert not connected
+
+
+
+@pytest.mark.asyncio
+async def test_failed_core_startup_never_leaves_capacity_subscribed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _patch_lifespan_dependencies(monkeypatch)
+    from polaris.infrastructure.messaging.nats.server_runtime import ensure_local_nats_runtime
+
+    async def ready_server(*args: Any, **kwargs: Any) -> None:
+        pass
+
+    def fail_assembly(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("failed core assembly")
+
+    calls = []
+
+    async def start() -> None:
+        calls.append("subscribed")
+
+    monkeypatch.setattr(f"{ensure_local_nats_runtime.__module__}.ensure_local_nats_runtime", ready_server)
+    monkeypatch.setattr("polaris.bootstrap.assembly.assemble_core_services", fail_assembly)
+    app = _make_app(Settings(workspace=tmp_path, nats=NATSConfig(enabled=True, required=True)))
+    app.state.engineering_run_service = SimpleNamespace(start_capacity_realtime=start)
+    with pytest.raises(RuntimeError, match="failed core assembly"):
+        async with lifespan(app):
+            pytest.fail("unavailable host unexpectedly started")
+    assert not calls
 
 
 @pytest.mark.asyncio
@@ -394,8 +433,9 @@ async def test_runtime_stream_admin_uses_native_enum_and_seconds_contract(
         async def add_stream(self, config: Any) -> None:
             captured.append(config.as_dict())
 
+    transport: Any = SimpleNamespace(jetstream=JetStream())
     admin = JetStreamAdmin(
-        SimpleNamespace(jetstream=JetStream()),
+        transport,
         JetStreamAdminConfig(
             stream_storage=storage, stream_retention=retention, stream_discard=discard, stream_max_age_seconds=42
         ),
@@ -470,11 +510,14 @@ async def test_lifespan_private_jetstream_first_publish_late_tail_and_borrowed_s
                 except OSError:
                     assert time.monotonic() < deadline, "private JetStream never started"
                     await asyncio.sleep(0.02)
-            assert not client.is_connected
+            def connected() -> bool:
+                return client.is_connected
+
+            assert not connected()
             async with lifespan(_make_app(settings)):
-                assert client.is_connected and client.jetstream is not None
+                assert connected() and client.jetstream is not None
                 stream = await client.jetstream.stream_info("HP_RUNTIME")
-                assert stream.state.messages == 0 and stream.config.max_age == 604800
+                assert stream.state.messages == 0 and stream.config.max_age == JetStreamConstants.STREAM_MAX_AGE_SECONDS
                 event = {
                     "workspace": str(tmp_path),
                     "session_id": "startup-before-websocket",
@@ -504,7 +547,7 @@ async def test_lifespan_private_jetstream_first_publish_late_tail_and_borrowed_s
                 # Idempotent public bootstrap preserves existing stream data.
                 assert await JetStreamAdmin(client).ensure_stream_exists()
                 stream = await client.jetstream.stream_info("HP_RUNTIME")
-                assert stream.state.messages == 1 and stream.config.max_age == 604800
+                assert stream.state.messages == 1 and stream.config.max_age == JetStreamConstants.STREAM_MAX_AGE_SECONDS
             assert not client.is_connected and process.poll() is None
             borrower = NATSClient(
                 TransportConfig(servers=[address], allow_reconnect=False, max_reconnect_attempts=0, connect_timeout=0.2)

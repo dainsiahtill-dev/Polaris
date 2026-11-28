@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import gzip
 import json
 import re
 from datetime import datetime, timezone
@@ -15,6 +18,7 @@ from polaris.infrastructure.messaging.nats.nats_types import (
     create_runtime_event,
 )
 from polaris.kernelone.storage import resolve_storage_roots
+from polaris.kernelone.concurrency import get_concurrency_manager
 
 
 def compact_engineering_payload(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -216,12 +220,84 @@ def compact_engineering_payload(kind: str, payload: dict[str, Any]) -> dict[str,
     return projected
 
 
+def _capacity_event_body(workspace: str, body: Any) -> dict[str, Any]:
+    """Allow only aggregate host capacity facts on a workspace's public channel."""
+    if not isinstance(body, dict) or set(body) != {"workspace", "scope_id", "revision", "capacity"}:
+        raise ValueError("invalid capacity event fields")
+    scope_id, revision, capacity = body["scope_id"], body["revision"], body["capacity"]
+    if (
+        body["workspace"] != workspace or not isinstance(scope_id, str) or not re.fullmatch(r"[0-9a-f]{16,64}", scope_id)
+        or type(revision) is not int or revision < 0 or not isinstance(capacity, dict)
+        or capacity.get("scope") != "host_shared_pool" or capacity.get("scope_id") != scope_id
+        or type(capacity.get("revision")) is not int or capacity["revision"] != revision
+    ):
+        raise ValueError("capacity event resource or workspace identity mismatch")
+    totals = {"platform_limit", "subscription_limit", "reserved", "occupied", "unknown_holds", "dispatchable"}
+    meta = {"scope", "scope_id", "revision", "observed_at", "observation_mode", "pools", "unknown"}
+    if set(capacity) - (meta | totals) or any(
+        count is not None and (type(count) is not int or count < 0)
+        for count in (capacity.get(key) for key in totals)
+    ):
+        raise ValueError("invalid shared capacity totals")
+    pool_fields = {"pool_id", "source", "limit", "reserved", "occupied", "unknown_holds", "dispatchable", "observed_at"}
+    for name, allowed in (("pools", pool_fields), ("unknown", {"field", "source"})):
+        rows = capacity.get(name)
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict) or set(row) - allowed
+            or any(value is not None and type(value) not in (int, float, str) for value in row.values())
+            for row in rows
+        ):
+            raise ValueError("capacity projection contains unsupported nested facts")
+    if type(capacity.get("observed_at")) not in (int, float) or not isinstance(capacity.get("observation_mode"), str):
+        raise ValueError("capacity projection is missing its observation")
+    if len(json.dumps(body, ensure_ascii=True, allow_nan=False)) > 128 * 1024:
+        raise ValueError("aggregate capacity event exceeds the runtime frame budget")
+    return body
+
+
 def engineering_event_envelope(event: dict[str, Any]) -> tuple[str, RuntimeEventEnvelope]:
     """SQL session sequence stays in payload; NATS owns envelope cursor."""
     workspace = str(event["workspace"])
     # The existing WS helper uses this same K1 resolver. Store events already
     # carry a validated absolute workspace; no legacy status facade is needed.
     workspace_key = str(resolve_storage_roots(workspace).workspace_key)
+    if event["kind"] == "capacity.changed":
+        body = _capacity_event_body(workspace, event["payload"])
+        channel = "status.capacity"
+        envelope = create_runtime_event(workspace_key, "", channel, "capacity.changed", body)
+        envelope.event_id = f"capacity:{workspace_key}:{body['scope_id']}:{body['revision']}"
+        envelope.ts = datetime.fromtimestamp(float(event["created_at"]), timezone.utc).isoformat()
+        return resolve_v2_subject(workspace_key, channel), envelope
+    if event["kind"] == "work_plan.changed":
+        body = event["payload"]
+        if body["workspace"] != workspace:
+            raise ValueError("work plan event workspace mismatch")
+        if any(key in body for key in ("view_encoding", "encoded_view", "view_bytes")):
+            raise ValueError("work plan transport encoding is assigned by the publisher")
+        view = body.get("view")
+        if body["requires_snapshot"] is False:
+            identity = ("workspace", "request_key", "plan_sha256", "revision", "catalog_revision", "project")
+            if not isinstance(view, dict) or any(view.get(key) != body[key] for key in identity):
+                raise ValueError("work plan projection identity mismatch")
+            raw = json.dumps(view, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+            if len(raw) > 32 * 1024:
+                body = {key: body[key] for key in identity}
+                encoded = (
+                    base64.b64encode(gzip.compress(raw, compresslevel=1, mtime=0))
+                    if len(raw) <= 4 * 1024 * 1024 else b""
+                )
+                if encoded and len(encoded) <= 120 * 1024:
+                    body.update(requires_snapshot=False, view_encoding="gzip+base64", view_bytes=len(raw),
+                                encoded_view=encoded.decode("ascii"))
+                else:
+                    body.update(requires_snapshot=True, reason="projection_too_large")
+        elif body["requires_snapshot"] is not True or "view" in body:
+            raise ValueError("invalid work plan snapshot notice")
+        channel = "status.work_plan"
+        envelope = create_runtime_event(workspace_key, "", channel, "work_plan.changed", body)
+        envelope.event_id = f"work-plan:{workspace_key}:{body['plan_sha256']}:{body['revision']}"
+        envelope.ts = datetime.fromtimestamp(float(event["created_at"]), timezone.utc).isoformat()
+        return resolve_v2_subject(workspace_key, channel), envelope
     session_id = str(event["session_id"])
     body = {
         "session_id": session_id,
@@ -248,6 +324,11 @@ async def publish_engineering_event(event: dict[str, Any]) -> bool:
     """Use only an already managed connection; offline callers do not start one."""
     if not get_default_client_snapshot()["is_connected"]:
         raise RuntimeError("engineering realtime publication unavailable: managed NATS client is disconnected")
-    subject, envelope = engineering_event_envelope(event)
+    if event["kind"] == "work_plan.changed":
+        subject, envelope = await asyncio.get_running_loop().run_in_executor(
+            get_concurrency_manager().get_io_pool(), engineering_event_envelope, event
+        )
+    else:
+        subject, envelope = engineering_event_envelope(event)
     client = await get_default_client()
     return await client.publish_js(stream=JetStreamConstants.STREAM_NAME, subject=subject, payload=envelope.to_dict())

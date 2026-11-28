@@ -72,7 +72,7 @@ vi.mock('./hooks/useLlmRuntimeGate', () => ({
   useLlmRuntimeGate: () => ({ llmRuntimeState: { state: 'UNKNOWN', blockedRoles: [] }, getLlmRoleBlockedReason: () => '' }),
 }));
 vi.mock('@/hooks/useFactory', () => ({ useFactory: (options: unknown) => { harness.factoryOptions(options); return { currentRun: null }; } }));
-vi.mock('@/services/engineeringRunService', () => ({ startEngineeringRun: harness.start, getEngineeringRun: harness.get, cancelEngineeringRun: harness.cancel, resumeEngineeringRun: harness.resume, discussEngineeringRole: harness.discuss }));
+vi.mock('@/services/engineeringRunService', () => ({ startEngineeringRun: harness.start, getEngineeringRun: harness.get, cancelEngineeringRun: harness.cancel, resumeEngineeringRun: harness.resume, discussEngineeringRole: harness.discuss, getWorkPlan: vi.fn(async () => ({ ok: true, data: { published: false, plan_sha256: null, request_key: null, project: null, claimable: [], waiting: [], acceptance: null, questions: [{ id: 'remaining_work', prompt: '整个产品还要做什么？', answer: { goal: null, materials: [], completion_criteria: [], open_tasks: [], open_questions: [] } }, { id: 'ready_today', prompt: '哪些工作今天就能同时开工？', answer: { claimable: [], waiting: [] } }, { id: 'marginal_agent', prompt: '再增加一个 Agent，能让客户更早拿到什么？', answer: { useful: false, mode: 'unpublished', task_ids: [], earlier_delivery: '还没有已发布的计划' } }] } })) }));
 vi.mock('@/hooks/useFactoryBench', () => ({ useFactoryBench: (options: unknown) => { harness.factoryBenchOptions(options); return harness.factoryBench; } }));
 vi.mock('@/services/controlPlane', () => ({
   getControlPlaneProjection: async () => ({ ok: true }),
@@ -265,6 +265,30 @@ describe('App engineering-only production entry', () => {
     expect(screen.getByTitle('/workspace/main')).toBeInTheDocument();
     expect(harness.start).toHaveBeenCalledWith(expect.objectContaining({ workspace: '/workspace/main' }));
     harness.settings.workspace = '/workspace/main';
+  });
+  it('opens the project console from the rail and returns to the same engineering workbench', async () => {
+    render(<App />);
+    expect(screen.getByRole('heading', { name: '新建工程运行' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '工程工作台' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '调度总控' }));
+    expect(await screen.findByRole('heading', { name: '调度总控' })).toBeInTheDocument();
+    expect(screen.getByText('整个产品还要做什么？')).toBeInTheDocument();
+    expect(screen.getByText('哪些工作今天就能同时开工？')).toBeInTheDocument();
+    expect(screen.getByText('再增加一个 Agent，能让客户更早拿到什么？')).toBeInTheDocument();
+    expect(screen.getByText('名额观测未接入')).toBeInTheDocument();
+    expect(screen.getByText('等待计划频道订阅确认')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '领取' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '提交' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: '新建工程运行' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '打开工程控制台' }));
+    expect(screen.getByRole('heading', { name: '新建工程运行' })).toBeInTheDocument();
+  });
+  it('can open the upper-console reference directly while an instance has no bound workspace', async () => {
+    window.history.replaceState({}, '', '/dispatch?dispatch_source=preview&instance=missing-workspace');
+    render(<App />);
+    expect(await screen.findByRole('button', { name: '原版交互预览', pressed: true })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: '新建工程运行' })).not.toBeInTheDocument();
+    expect(harness.start).not.toHaveBeenCalled();
   });
   it('blocks an instance with no workspace binding instead of writing to settings workspace', () => {
     window.history.replaceState({}, '', '/?instance=missing-workspace');
