@@ -329,8 +329,18 @@ export function DispatchConsole({
 }
 
 function QuestionAnswer({ id, view }: { id: string; view: WorkPlanView | null }) {
-  if (view?.published && !view.planSha256)
+  if (view?.published && !view.planSha256) {
+    // No version is selected, so no task rows from any plan may render.
+    if (id === 'ready_today') {
+      return (
+        <div className="mt-3 space-y-2 text-sm text-[var(--cx-ink-dim)]">
+          <p>{view.notice || '请选择计划版本。'}</p>
+          <p>没有可领取的任务。</p>
+        </div>
+      );
+    }
     return <p className="mt-3 text-sm text-[var(--cx-ink-dim)]">{view.notice || '请选择计划版本。'}</p>;
+  }
   if (!view) {
     if (id === 'remaining_work')
       return <p className="mt-3 text-sm text-[var(--cx-ink-dim)]">客户目标、资料和未完成工作都未知。</p>;
