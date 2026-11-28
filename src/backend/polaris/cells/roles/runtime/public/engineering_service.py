@@ -2844,6 +2844,67 @@ class EngineeringRunService:
                 )
         return result
 
+
+
+    async def _run_isolated_qa(
+        self,
+        command: RoleRunCommand,
+        *,
+        scope: PermissionScope,
+        limits: RunLimits,
+        cancel: asyncio.Event,
+    ) -> RoleRunResult:
+        """Run QA against its own deadline, then restore the Director's owner limits."""
+        qa_limits = self._qa_review_limits(limits, command.session_id)
+        owner = self._owner.get()
+        token = None
+        if owner is not None and qa_limits is not limits:
+            token = self._owner.set((owner[0], owner[1], qa_limits, owner[3], owner[4]))
+        try:
+            return await self.run_role(command, scope=scope, limits=qa_limits, cancel=cancel)
+        finally:
+            if token is not None:
+                self._owner.reset(token)
+
+    def _qa_review_limits(self, limits: RunLimits, session_id: str) -> RunLimits:
+        """Open the reserved review clock when the Director already spent it.
+
+        The returned object is the host limits when no extension is needed.
+        A longer deadline is used only by the nested QA frame. The Director's
+        owner limits are restored after that frame returns.
+        """
+        if limits.deadline is None:
+            return limits
+        from polaris.cells.roles.runtime.internal.engineering_roles import qa_execution_deadline
+
+        prior = self.store.load_events(session_id, kinds=("qa_execution_window",))
+        if prior:
+            deadline = float(prior[0]["payload"]["qa_deadline"])
+        else:
+            now = time.time()
+            try:
+                created = float(self.store.load_run(session_id, workspace=self.workspace).get("created_at") or 0.0)
+            except (KeyError, OSError, TypeError, ValueError):
+                created = 0.0
+            deadline = qa_execution_deadline(
+                host_deadline=limits.deadline, created_at=created, observed_at=now
+            )
+            self.store.append_event(
+                session_id,
+                kind="qa_execution_window",
+                role="qa",
+                payload={
+                    "host_deadline": limits.deadline,
+                    "qa_deadline": deadline,
+                    "created_at": created,
+                    "observed_at": now,
+                    "extended": deadline is not None and deadline > limits.deadline,
+                },
+            )
+        if deadline is None or deadline == limits.deadline:
+            return limits
+        return replace(limits, deadline=deadline)
+
     def _has_budget_for(self, limits: RunLimits, *, session_id: str) -> bool:
         """Whether the remaining budget still covers a review round.
 
@@ -3066,7 +3127,7 @@ class EngineeringRunService:
                 },
             )
         else:
-            result = await self.run_role(
+            result = await self._run_isolated_qa(
                 replace(command, role="qa", instruction=instruction, workflow="direct", required_checks=()),
                 scope=scope,
                 limits=limits,

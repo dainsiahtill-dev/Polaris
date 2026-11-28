@@ -20,7 +20,12 @@ from typing import Any, Literal, cast
 from polaris.cells.roles.runtime.internal.engineering_acceptance import ClauseFinding, require_observed_clause_evidence
 from polaris.cells.roles.runtime.internal.engineering_execution_policy import resolve_execution_policy
 from polaris.cells.roles.runtime.internal.engineering_file_cards import stale_file_observation
-from polaris.cells.roles.runtime.internal.engineering_roles import register_consult_tool, role_instruction, role_scope
+from polaris.cells.roles.runtime.internal.engineering_roles import (
+    qa_min_fraction,
+    register_consult_tool,
+    role_instruction,
+    role_scope,
+)
 from polaris.cells.roles.runtime.internal.engineering_session import EngineeringSessionStore
 from polaris.cells.roles.runtime.internal.engineering_tools import EngineeringTools, bounded_output
 from polaris.cells.roles.runtime.internal.engineering_validation_fingerprint import active_failure_revisions
@@ -398,7 +403,6 @@ _QA_TURN_GRACE = 5
 # by reading the actual source files") when the 600s reserve forced a verdict —
 # the run ended interrupted with project_outcome unknown even though verification
 # had passed. The reviewer gets a guaranteed share and the Director yields.
-_QA_MIN_FRACTION_DEFAULT = 0.45
 
 
 def _retention_fold_window(
@@ -1242,14 +1246,11 @@ async def run_engineering_loop(
     )
     qa_turn_limit = int(os.environ.get("KERNELONE_ENGINEERING_QA_MAX_TURNS", str(_QA_TURN_LIMIT_DEFAULT)) or 0)
     qa_turns = 0
-    qa_min_fraction = min(
-        0.8,
-        max(0.0, float(os.environ.get("KERNELONE_ENGINEERING_QA_MIN_FRACTION", str(_QA_MIN_FRACTION_DEFAULT)) or 0)),
-    )
+    qa_share = qa_min_fraction()
     # 到点必须把候选交给独立审查，否则审查会被压到没有时间读源码。
-    if limits.deadline is not None and qa_min_fraction > 0:
+    if limits.deadline is not None and qa_share > 0:
         _created_at = float(store.load_run(command.session_id, workspace=command.workspace)["created_at"])
-        director_deadline = float(limits.deadline) - (float(limits.deadline) - _created_at) * qa_min_fraction
+        director_deadline = float(limits.deadline) - (float(limits.deadline) - _created_at) * qa_share
     else:
         director_deadline = None
     # The host selected the run's shell policy (bash_pipefail_v1). Ordinary
@@ -1346,13 +1347,13 @@ async def run_engineering_loop(
                     role="director",
                     payload={
                         "turn_seq": turn_seq,
-                        "qa_min_fraction": qa_min_fraction,
+                        "qa_min_fraction": qa_share,
                         "verification": run_now.get("verification"),
                     },
                 )
                 return finish(
                     "completed",
-                    f"Director reached the host's QA share boundary ({qa_min_fraction:.0%} of the run "
+                    f"Director reached the host's QA share boundary ({qa_share:.0%} of the run "
                     "budget reserved for independent review). Handing the current candidate to QA.",
                 )
             if epoch_runtime is not None:

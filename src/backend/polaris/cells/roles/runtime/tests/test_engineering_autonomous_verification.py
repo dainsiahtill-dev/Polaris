@@ -17,7 +17,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from polaris.cells.roles.runtime.public.contracts.engineering_run import PermissionScope, RoleRunCommand, RunLimits
+from polaris.cells.roles.runtime.public.contracts.engineering_run import (
+    PermissionScope,
+    RoleRunCommand,
+    RoleRunResult,
+    RunLimits,
+)
 from polaris.cells.roles.runtime.public.engineering_service import EngineeringRunService
 from polaris.cells.roles.runtime.tests.engineering_support import (
     ScriptedProvider,
@@ -119,6 +124,82 @@ def test_review_reserve_scales_with_the_run_budget(
 
     spent = RunLimits(time.time() - 1, 1_000_000, 64_000)
     assert service._has_budget_for(spent, session_id="spent-run") is False
+
+
+def test_qa_execution_deadline_opens_the_reserved_share_after_overrun() -> None:
+    from polaris.cells.roles.runtime.internal.engineering_roles import qa_execution_deadline
+
+    now = 1_800_000_000.0
+    # 100s original span, 1s left. The 45% share is 45s, not the leftover second.
+    deadline = qa_execution_deadline(
+        host_deadline=now + 1, created_at=now - 99, observed_at=now, fraction=0.45
+    )
+    assert deadline == pytest.approx(now + 45)
+    # Enough time remains, so review stays inside the host deadline.
+    assert qa_execution_deadline(
+        host_deadline=now + 80, created_at=now - 20, observed_at=now, fraction=0.45
+    ) == pytest.approx(now + 80)
+    # Fixture epochs must not be treated as a multi-decade span.
+    assert qa_execution_deadline(
+        host_deadline=now + 40, created_at=1, observed_at=now, fraction=0.45
+    ) == pytest.approx(now + 40)
+    assert qa_execution_deadline(
+        host_deadline=now + 1, created_at=now - 99, observed_at=now, fraction=0
+    ) == pytest.approx(now + 1)
+
+
+def test_qa_review_limits_record_one_window_and_leave_host_limits_unchanged(
+    isolated_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_800_000_000.0
+    host = RunLimits(now + 1, 1_000_000, 64_000)
+    events: list[dict[str, Any]] = []
+    service = EngineeringRunService(isolated_workspace, require_qa=True, permission_resolver=lambda _row: None)
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(service.store, "load_events", lambda *_args, **_kwargs: events)
+    monkeypatch.setattr(service.store, "load_run", lambda *_args, **_kwargs: {"created_at": now - 99})
+
+    def append(_session_id: str, *, kind: str, role: str, payload: dict[str, Any]) -> int:
+        events.append({"kind": kind, "role": role, "payload": payload})
+        return 1
+
+    monkeypatch.setattr(service.store, "append_event", append)
+    isolated = service._qa_review_limits(host, "qa-window")
+    again = service._qa_review_limits(host, "qa-window")
+    assert host.deadline == now + 1
+    assert isolated.deadline == pytest.approx(now + 45)
+    assert again.deadline == isolated.deadline
+    assert len(events) == 1 and events[0]["payload"]["extended"] is True
+
+
+@pytest.mark.asyncio
+async def test_isolated_qa_frame_restores_the_director_deadline(
+    isolated_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_800_000_000.0
+    host = RunLimits(now + 1, 1_000_000, 64_000)
+    service = EngineeringRunService(isolated_workspace, require_qa=True, permission_resolver=lambda _row: None)
+    command = RoleRunCommand("qa-window", "qa", "Review the candidate.", isolated_workspace)
+    scope = PermissionScope((isolated_workspace,), (), frozenset({"read_file", "report_review"}), False)
+    cancel = asyncio.Event()
+    seen: dict[str, RunLimits] = {}
+
+    async def fake_run(_command: RoleRunCommand, *, scope: PermissionScope, limits: RunLimits, cancel: asyncio.Event):
+        del scope, cancel
+        seen["limits"] = limits
+        seen["owner"] = service._owner.get()[2]
+        return RoleRunResult(command.session_id, "qa", "reviewed", "completed", "not_run", ())
+
+    monkeypatch.setattr(service, "run_role", fake_run)
+    monkeypatch.setattr(service, "_qa_review_limits", lambda limits, _session: replace(limits, deadline=now + 45))
+    token = service._owner.set((command, scope, host, cancel, object()))
+    try:
+        await service._run_isolated_qa(command, scope=scope, limits=host, cancel=cancel)
+        assert service._owner.get()[2] is host
+    finally:
+        service._owner.reset(token)
+    assert seen["limits"].deadline == now + 45
+    assert seen["owner"].deadline == now + 45
 
 
 async def test_text_completion_without_checks_returns_feedback_to_same_director(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
@@ -103,14 +104,48 @@ _PROMPTS = {
 }
 
 
+def qa_min_fraction() -> float:
+    """Reserved share of the original run span for independent review."""
+    raw = os.environ.get("KERNELONE_ENGINEERING_QA_MIN_FRACTION", "0.45")
+    try:
+        value = float(raw or 0)
+    except ValueError:
+        value = 0.45
+    return min(0.8, max(0.0, value))
+
+
+def qa_execution_deadline(
+    *,
+    host_deadline: float | None,
+    created_at: float,
+    observed_at: float,
+    fraction: float | None = None,
+) -> float | None:
+    """Give review its reserved share even if the Director already spent it.
+
+    The host deadline still bounds the Director. When that deadline still
+    contains the reserved share, review uses it unchanged. When the Director
+    has consumed the share, review starts its own clock of the same length.
+    A missing or non-positive share does not extend the host deadline.
+    """
+    if host_deadline is None:
+        return None
+    share = qa_min_fraction() if fraction is None else min(0.8, max(0.0, fraction))
+    if share <= 0:
+        return host_deadline
+    start = created_at if created_at >= 946_684_800.0 else observed_at
+    reserved = max(0.0, host_deadline - start) * share
+    return max(host_deadline, observed_at + reserved)
+
+
 def qa_review_reserve_seconds(*, deadline: float, created_at: float, observed_at: float) -> float:
     """Limit the shared QA reserve to a quarter of this run, capped at ten minutes.
 
-    This is the buffer that lets a forced verdict be recorded. It is deliberately
-    not the reviewer's working window: the reviewer's share comes from the
-    Director yielding (``KERNELONE_ENGINEERING_QA_MIN_FRACTION`` in engineering_loop). Shrinking
-    this further does not buy the reviewer more time — the wall clock is the wall
-    clock — it only risks the run ending without a recorded decision.
+    This is the buffer that lets a forced verdict be recorded. The reviewer's
+    working window is ``qa_execution_deadline``: Director yielding leaves the
+    share inside the host deadline, and review start opens that share if the
+    Director already consumed it. Shrinking this reserve does not buy review
+    more time. It only risks the run ending without a recorded decision.
     """
     start = created_at if created_at > 0 else observed_at
     return min(600.0, max(0.0, deadline - start) * 0.25)
