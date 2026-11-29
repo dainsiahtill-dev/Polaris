@@ -1488,7 +1488,9 @@ async def run_engineering_loop(
                     parse_cartographer_response,
                 )
 
-                narrative = cartographer_runtime.poll()
+                # 优先同步画：Director 等制图完成，期间状态稳定 → 画即当前。
+                # 异步残留（早前调度的）仍走 poll，不丢弃。
+                narrative = await cartographer_runtime.draw_now() or cartographer_runtime.poll()
                 if narrative is not None and await asyncio.to_thread(
                     cartographer_runtime.retire_delivered_probe,
                     journal_events,

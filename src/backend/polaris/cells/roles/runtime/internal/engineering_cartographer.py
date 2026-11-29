@@ -1131,6 +1131,8 @@ class CartographerRuntime:
         self._offered_decisions: set[str] = set()
         self._decision_receipt: dict[str, Any] = {}
         self._consumed = ""
+        self._drawn_keys: set[str] = set()
+        self._delivered_fingerprint: str = ""
         self._checked_delivery_refs: set[str] = set()
         self._last_error = ""
 
@@ -1166,6 +1168,36 @@ class CartographerRuntime:
     @property
     def decision_receipt(self) -> dict[str, Any]:
         return dict(self._decision_receipt)
+
+    async def draw_now(self) -> str | None:
+        """同步画：Director 等它完成，期间状态稳定 → 画出来即"当前"。
+
+        异步画的致命伤：Director 继续改 revision，画完必然过时 → 被 stale 门拒
+        （实测 16/16 全拒，等于没有这头兽）。契约要求"只注入被制图那个 candidate"，
+        所以画必须发生在状态稳定时 —— 同步等待是唯一能保证的機制。
+        """
+
+        if not self._request:
+            return None
+        # 以 fingerprint 去重：同一个 RunCard 只画一次（异步或同步）。
+        if self._fingerprint and self._fingerprint == self._delivered_fingerprint:
+            return None
+        # 已有在飞的异步画：等它，不重复画（否则同一 decision 记两次）。
+        if self._job is not None and not self._job.done():
+            try:
+                results = await self._job
+            except Exception:  # noqa: BLE001 - 画失败退回下轮
+                return None
+            self._job = None
+            return results[0] if results else None
+        try:
+            results = await self.pool.draw_many([self._request])
+        except Exception:  # noqa: BLE001 - 画失败退回异步/下轮
+            return None
+        self._job = None
+        if self._fingerprint:
+            self._delivered_fingerprint = self._fingerprint
+        return results[0] if results else None
 
     def schedule(self, request: dict[str, Any], *, fingerprint: str) -> bool:
         # Never abandon an in-flight draw: the model may take longer than one
