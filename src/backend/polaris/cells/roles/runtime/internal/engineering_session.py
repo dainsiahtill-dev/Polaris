@@ -1641,8 +1641,6 @@ class EngineeringSessionStore:
             verdict = "unknown"
         if (verification_starting or start_seq > verification_seq) and verdict != "not_run":
             verdict = "unknown"
-        import sys as _sys
-        print("DBG verdict=", verdict, "decision_seq=", decision_seq, "binding=", {k: (v if k!="inputs" else "...") for k,v in (review_binding or {}).items()}, "verification_seq=", verification_seq, "rev=", row.get("workspace_revision"), file=_sys.stderr)
         required = bool(row["require_qa"])
         if verdict == "approved" and row["verification"] != "passed":
             verdict = "unknown"
@@ -1712,8 +1710,6 @@ class EngineeringSessionStore:
         #   decision_seq <= terminal.seq → 裁决在交付终态之前到达 → 正常生效
         # 实测：契约用例 decision=15 > terminal=14（晚到，须定格）；
         #      正常用例 decision=101 < terminal=102（同轮内，须生效）。
-        import sys as _sys
-        print("DBG ext=", unresolved_external, "instr_mismatch=", self._instruction_mismatch(connection, row), file=_sys.stderr)
         frozen = bool(
             terminal is not None
             and terminal["outcome"] != "accepted"

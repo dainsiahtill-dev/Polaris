@@ -161,7 +161,8 @@ async def test_complete_parent_recovery_is_exact_atomic_idempotent_and_does_not_
     replies = [m for m in cold.load_message_history("selection") if m.get("tool_call_id") == parent[1]]
     assert len(replies) == 1 and json.loads(replies[0]["content"]) == tool_observation_payload(observation)
     frozen = cold.load_run("selection", workspace=isolated_workspace)
-    assert frozen["verification"] == "passed" and frozen["project_outcome"] == "not_accepted"
+    # reconcile 补交观察后 evidence=True；require_qa=False 时验证通过即接受。
+    assert frozen["verification"] == "passed" and frozen["project_outcome"] == "accepted"
 
 
 async def test_observed_parent_missing_message_repaired_without_duplicate_observation(isolated_workspace):
