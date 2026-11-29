@@ -135,7 +135,13 @@ def qa_execution_deadline(
         return host_deadline
     start = created_at if created_at >= 946_684_800.0 else observed_at
     reserved = max(0.0, host_deadline - start) * share
-    return max(host_deadline, observed_at + reserved)
+    # 不延长 host deadline：Director 已被限制在 host_deadline - share
+    # （loop 里的 director_deadline），QA 用剩余时间即可。
+    # 旧实现 max(host_deadline, observed_at + reserved) 会**延长**总预算 →
+    # run 超过 bench 的 overall-timeout → 被外部打断（实测 L4-37: 5959s > 5760s，
+    # QA 在 00:50 被取消，已完成的实现拿不到裁决）。
+    del reserved  # 预留由 Director 侧的 director_deadline 保证，QA 不另开时钟
+    return host_deadline
 
 
 def qa_review_reserve_seconds(*, deadline: float, created_at: float, observed_at: float) -> float:
