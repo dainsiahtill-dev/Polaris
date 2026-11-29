@@ -345,6 +345,7 @@ async def test_final_qa_owner_cannot_be_bypassed_by_an_adapter_without_actual_im
 
     async def adapter_without_images(*_args: Any, **_kwargs: Any) -> RoleRunResult:
         frame = service.store.append_event(command.session_id, kind="role_started", role="qa", payload={})
+        _bind_qa_frame(service, command, scope, limits, frame)
         turn = service.store.append_event(command.session_id, kind="turn_started", role="qa", payload={})
         service.store.record_tool_dispatch(
             command.session_id,
@@ -379,6 +380,31 @@ async def test_final_qa_owner_cannot_be_bypassed_by_an_adapter_without_actual_im
     assert verdict == expected
     final = service.store.load_events(command.session_id)[-1]
     assert final["kind"] == "qa_review_completed" and final["payload"]["verdict"] == expected
+
+
+def _bind_qa_frame(service, command, scope, limits, frame_seq: int) -> None:
+    """QA 帧必须留下**只读**执行绑定（产品要求，qa_execution_authorized 校验）。
+
+    产品契约：QA 只能引用一份"只读帧授权"——write_roots 为空、
+    network_allowed=False、工具在 _QA_TOOLS 内。测试的主 scope 是可写的，
+    所以这里为绑定单独构造只读 scope（真实 loop 的 QA 帧本就是只读的）。
+    """
+
+    from polaris.cells.roles.runtime.internal.engineering_roles import _QA_TOOLS, role_execution_binding
+
+    read_only = PermissionScope(
+        scope.read_roots,
+        (),
+        frozenset(_QA_TOOLS),
+        False,
+        scope.browser,
+    )
+    service.store.append_event(
+        command.session_id,
+        kind="role_execution_bound",
+        role="qa",
+        payload=role_execution_binding("qa", read_only, limits, frame_seq=frame_seq),
+    )
 
 
 @pytest.mark.asyncio
@@ -425,7 +451,8 @@ async def test_qa_browser_gate_requires_current_entry_before_judgment(
         )
         return turn
 
-    service.store.append_event(command.session_id, kind="role_started", role="qa", payload={})
+    _frame = service.store.append_event(command.session_id, kind="role_started", role="qa", payload={})
+    _bind_qa_frame(service, command, scope, limits, _frame)
     observed("browser_observe", "previous", page_error if capture == "stale_error_current_clean" else clean)
     cited = {
         "made_up_citation": "made-up",
@@ -446,7 +473,8 @@ async def test_qa_browser_gate_requires_current_entry_before_judgment(
 
     async def adapter(*_args: Any, **_kwargs: Any) -> RoleRunResult:
         nonlocal report_turn
-        service.store.append_event(command.session_id, kind="role_started", role="qa", payload={})
+        _frame = service.store.append_event(command.session_id, kind="role_started", role="qa", payload={})
+        _bind_qa_frame(service, command, scope, limits, _frame)
         if capture not in {"stale", "after_report"}:
             content = {
                 "malformed": "{}",

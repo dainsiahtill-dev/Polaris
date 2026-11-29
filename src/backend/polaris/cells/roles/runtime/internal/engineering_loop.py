@@ -1038,6 +1038,7 @@ async def run_engineering_loop(
 
     frame_guidance: list[str] = []
     events = store.load_events(command.session_id)
+    # 注：bound 的补发放在 if/else 之后（frame_seq 已确定），见下方。
     starts = [event for event in events if event["kind"] == "role_started" and event["role"] == command.role]
     last_start = starts[-1] if starts else None
     unfinished = last_start is not None and not any(
@@ -1082,6 +1083,9 @@ async def run_engineering_loop(
             payload={"instruction": command.instruction, "purpose": purpose},
         )
         messages = []
+    # 执行绑定对**两个分支**都补发：continuation 帧（if 分支）与新建帧（else）
+    # 都要留下 role_execution_bound，否则投影判定"QA 未绑定只读授权"→ unknown
+    # （实测重构引入的回归：continuation 的 QA 帧丢绑定）。
     from polaris.cells.roles.runtime.internal.engineering_roles import role_execution_binding
 
     if not any(

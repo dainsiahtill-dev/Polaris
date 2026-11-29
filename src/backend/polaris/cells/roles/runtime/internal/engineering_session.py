@@ -1564,7 +1564,24 @@ class EngineeringSessionStore:
         digest = payload.get("sha256") if isinstance(payload, dict) else None
         if not isinstance(digest, str) or not digest:
             return True
-        current = hashlib.sha256(str(row.get("instruction") or "").encode("utf-8")).hexdigest()
+        # 比对**实际发给 Director 的指令**，不是 runs.instruction（原目标）。
+        # collaborative 下实际指令是 collaborative_instruction(original)，
+        # 与原目标不同 —— 拿原目标比对会恒 mismatch（实测重构后所有
+        # collaborative 运行被判 not accepted）。
+        start = connection.execute(
+            "SELECT payload FROM events WHERE session_id=? AND kind='role_started' AND role='director' "
+            "ORDER BY seq LIMIT 1",
+            (row["session_id"],),
+        ).fetchone()
+        if start is not None:
+            try:
+                actual = json.loads(start["payload"]).get("instruction")
+            except (TypeError, json.JSONDecodeError):
+                actual = None
+        else:
+            actual = None
+        current_text = str(actual if isinstance(actual, str) and actual else (row.get("instruction") or ""))
+        current = hashlib.sha256(current_text.encode("utf-8")).hexdigest()
         return digest != current
 
     def _acceptance(
@@ -1624,6 +1641,8 @@ class EngineeringSessionStore:
             verdict = "unknown"
         if (verification_starting or start_seq > verification_seq) and verdict != "not_run":
             verdict = "unknown"
+        import sys as _sys
+        print("DBG verdict=", verdict, "decision_seq=", decision_seq, "binding=", {k: (v if k!="inputs" else "...") for k,v in (review_binding or {}).items()}, "verification_seq=", verification_seq, "rev=", row.get("workspace_revision"), file=_sys.stderr)
         required = bool(row["require_qa"])
         if verdict == "approved" and row["verification"] != "passed":
             verdict = "unknown"
@@ -1688,7 +1707,19 @@ class EngineeringSessionStore:
         # （project_outcome 非 NULL）；QA 中断帧写的 run_updated outcome 为 NULL，
         # 不算交付决定。实测 L1-09：裁决(1727)在交付终态(1728)之前，
         # 修窗口后 terminal 不会命中 1479，门不拦。
-        if terminal is not None and terminal["outcome"] != "accepted":
+        # 定格判据是**时序**，不是 outcome 取值：
+        #   decision_seq > terminal.seq  → 裁决晚于交付终态 → 交付已定格，不提升
+        #   decision_seq <= terminal.seq → 裁决在交付终态之前到达 → 正常生效
+        # 实测：契约用例 decision=15 > terminal=14（晚到，须定格）；
+        #      正常用例 decision=101 < terminal=102（同轮内，须生效）。
+        import sys as _sys
+        print("DBG ext=", unresolved_external, "instr_mismatch=", self._instruction_mismatch(connection, row), file=_sys.stderr)
+        frozen = bool(
+            terminal is not None
+            and terminal["outcome"] != "accepted"
+            and decision_seq > terminal["seq"]
+        )
+        if frozen:
             accepted = False
         # unproven：宿主检查全绿、当前 revision 有绑定证据，但**没有有效的独立裁决**
         # （QA 未裁/复审未裁完）。这与"harness 坏了"的 unknown 是两回事 ——
@@ -1709,7 +1740,11 @@ class EngineeringSessionStore:
         # 变成 not_run，只认 unknown 会让 unproven 永不触发 → 又退回 UNKNOWN。
         no_valid_verdict = verdict in {"unknown", "not_run"}
         unproven = bool(required and no_valid_verdict and (evidence or ever_passed))
-        outcome = (
+        # 定格：裁决晚于交付终态时，交付结论保持不变（契约要求，不是重算）。
+        if frozen and terminal is not None:
+            outcome = str(terminal["outcome"] or "not_accepted")
+        else:
+            outcome = (
             "unknown"
             if unresolved_external
             else "accepted"
@@ -1725,7 +1760,7 @@ class EngineeringSessionStore:
             or (required and verdict == "unknown")
             or (required and verdict == "approved" and evidence and not fidelity_ok)
             else "not_accepted"
-        )
+            )
         return {
             "require_qa": required,
             "qa_verdict": verdict,
