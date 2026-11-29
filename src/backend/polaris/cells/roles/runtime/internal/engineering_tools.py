@@ -234,7 +234,9 @@ class EngineeringTools:
         # MCP 工具（配置驱动）：工具名形如 mcp__<server>__<tool>。
         # 授权不外扩：MCP 工具与 repo_rg/read_file 一样是普通工具，
         # 由 host 配置决定可用性；server 不可用时工具不可用（fail-closed）。
-        self.mcp_tools = dict(mcp_tools or {})
+        granted = {str(name) for name in scope.enabled_tools}
+        # External MCP effects stay outside the request unless the host named them.
+        self.mcp_tools = {name: schema for name, schema in dict(mcp_tools or {}).items() if name in granted}
         self._mcp_call = mcp_call
         self.scope = replace(
             scope,
@@ -474,6 +476,7 @@ class EngineeringTools:
         *,
         execution_policy: CommandExecutionPolicy | None = None,
         output_capture: CommandOutputCapture | None = None,
+        extra_write_roots: tuple[Path, ...] = (),
     ) -> ToolObservation:
         """Execute one call in source order; errors remain explicit observations."""
         name = tool
@@ -490,7 +493,17 @@ class EngineeringTools:
                 if self._mcp_call is None:
                     raise ValueError(f"{name} 需要 MCP 客户端（本 session 未配置 MCP server）")
                 server, _, tool_name = name[len("mcp__") :].partition("__")
-                outcome = await self._mcp_call(server, tool_name or name, args)
+                try:
+                    outcome = await self._mcp_call(server, tool_name or name, args)
+                except Exception as exc:
+                    return self._observation(
+                        call_id,
+                        name,
+                        False,
+                        f"{type(exc).__name__}: {exc}\n"
+                        "external effect unknown: the MCP call may have reached the server before it failed. "
+                        "Inspect current state before retrying; the call was not replayed.",
+                    )
                 text = outcome if isinstance(outcome, str) else json.dumps(outcome, ensure_ascii=False, default=str)
                 return ToolObservation(call_id, name, True, text, None, False)
             if name == "browser_observe":
@@ -666,7 +679,7 @@ class EngineeringTools:
                 completed = await self._process(
                     (execution_policy or resolve_execution_policy(None)).argv(command),
                     timeout=timeout,
-                    writes=self.scope.write_roots,
+                    writes=(*self.scope.write_roots, *extra_write_roots),
                     command_cache_write=True,
                     **(
                         {"capture_output_root": output_capture.root}
@@ -936,26 +949,25 @@ class EngineeringTools:
         # Fixed source-reader helpers do not consume persistent command inputs.
         # Only ordinary execute_command uses the explicit host cache grant.
         cache_mode = self.scope.command_cache if command_cache_write else "disabled"
-        self.run_output_root.mkdir(parents=True, exist_ok=True)
         parameters = inspect.signature(self._process).parameters
         var_keyword = any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
-        run_output = self.run_output_root
         capture_root = capture_output_root if "capture_output_root" in parameters or var_keyword else None
-        # Validate the ordinary command's containment before allocating any
-        # persistent resource. Unsupported platforms or invalid source grants
-        # must leave even an explicitly granted cache absent.
-        prepared = build_workspace_sandbox_argv(
-            argv,
-            workspace=self.workspace,
-            cwd=self.workspace,
-            read_roots=self.scope.read_roots,
-            write_roots=writes,
-            network_allowed=self.scope.network_allowed,
-            toolchain_bin_dirs=self.scope.toolchain_bin_dirs,
-            toolchain_env=dict(self.scope.toolchain_env),
-            capture_output_root=capture_root,
-            run_output_root=run_output,
-        )
+        # Validate containment before allocating run-output or a command cache.
+        # Unsupported platforms and grants outside the workspace must leave both absent.
+        containment = {
+            "workspace": self.workspace,
+            "cwd": self.workspace,
+            "read_roots": self.scope.read_roots,
+            "write_roots": writes,
+            "network_allowed": self.scope.network_allowed,
+            "toolchain_bin_dirs": self.scope.toolchain_bin_dirs,
+            "toolchain_env": dict(self.scope.toolchain_env),
+            "capture_output_root": capture_root,
+        }
+        build_workspace_sandbox_argv(argv, **containment)
+        self.run_output_root.mkdir(parents=True, exist_ok=True)
+        run_output = self.run_output_root
+        prepared = build_workspace_sandbox_argv(argv, run_output_root=run_output, **containment)
         command_cache = resolve_command_cache(
             self.workspace, cache_mode, create=command_cache_write and cache_mode == "read_write"
         )

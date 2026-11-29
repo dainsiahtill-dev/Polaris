@@ -27,6 +27,7 @@ from polaris.cells.roles.runtime.internal.engineering_work_plan import (
     _plan_transaction,
     _require_id,
     read_work_attempts,
+    work_instruction,
 )
 from polaris.cells.roles.runtime.internal.engineering_work_worker_policy import (
     WorkerGrant as WorkerGrant,
@@ -206,14 +207,7 @@ def _reserve_intent(
         if deadline <= time.time():
             raise PermissionError("worker dispatch deadline expired")
         materials = {name: grant.inputs[name].model_dump() for name in task["inputs"]}
-        instruction = (
-            "Implement only this work-plan task in the bound worker workspace. Use the supplied frozen inputs and satisfy the stated completion condition.\n"
-            + json.dumps(
-                {"project": document["project"], "goal": document["pm"]["goal"], "task": task, "materials": materials},
-                ensure_ascii=False,
-                sort_keys=True,
-            )
-        )
+        instruction = work_instruction(document, task, materials, detail.get("consumed_upstream"))
         intent = {
             "key": key,
             "parent_instance": grant.parent_instance,

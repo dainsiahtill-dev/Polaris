@@ -732,3 +732,38 @@ async def test_valid_abstention_records_a_single_neutral_draw_without_visible_ad
         for e in store.load_events(command.session_id, kinds=("run_card_injected",))
     )
     assert all("The retained source already answers" not in json.dumps(r["body"]) for r in scripted_provider.requests)
+
+
+def test_narrative_reusing_old_conclusion_is_rejected() -> None:
+    from types import SimpleNamespace
+
+    conclusion = "skeleton IK matches the archived study"
+    runtime = CartographerRuntime(SimpleNamespace())
+    runtime._request = {
+        "working_state": {"workspace_revision": 1, "verification": "not_run", "phase": "DIAGNOSE"},
+        "evidence_refs": ["event:1"],
+    }
+    facts = {
+        "workspace_revision": 1,
+        "verification": "not_run",
+        "phase": "DIAGNOSE",
+        "allowed_phases": {"DIAGNOSE"},
+        "failure_signatures": set(),
+        "evidence_refs": {"event:1"},
+        "physical_request_body": {"messages": [{"role": "user", "content": "Current candidate: attempt-2"}]},
+        "prior_conclusions": [
+            {"source_ref": "event:4", "old_candidate": "attempt-1", "conclusion": conclusion}
+        ],
+    }
+    narrative = {
+        "phase": "DIAGNOSE",
+        "intent": "Record the observed result",
+        "completed": [conclusion],
+        "next_actions": [{"action": "Keep the current candidate open", "why": "The old study is not this attempt", "expected": "Acceptance stays unverified"}],
+        "evidence_refs": ["event:1"],
+        "uncertain": True,
+        "reason": "The summary repeated an older candidate conclusion.",
+    }
+    with pytest.raises(NarrativeRejectedError, match="event:4") as rejection:
+        runtime.validate_current(narrative, facts)
+    assert rejection.value.code == "stale_conclusion"

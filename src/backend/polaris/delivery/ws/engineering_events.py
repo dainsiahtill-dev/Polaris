@@ -220,6 +220,29 @@ def compact_engineering_payload(kind: str, payload: dict[str, Any]) -> dict[str,
     return projected
 
 
+
+def _subject_rejected(row: object) -> bool:
+    allowed = {"kind", "id", "source", "disabled", "rate_limited", "dispatchable", "dispatchable_source"}
+    if not isinstance(row, dict) or set(row) - allowed or {"kind", "id", "source"} - set(row):
+        return True
+    kind, ident, source = row["kind"], row["id"], row["source"]
+    if kind not in {"model", "role"} or type(ident) is not str or not ident or any(ch.isspace() for ch in ident) or len(ident) > 128:
+        return True
+    if kind == "model" and (ident.count("/") != 1 or ident.startswith("/") or ident.endswith("/")):
+        return True
+    if kind == "role" and ident not in {"director", "pm", "chief_engineer", "qa"}:
+        return True
+    if type(source) is not str or not source or len(source) > 1024:
+        return True
+    disabled, limited = row.get("disabled", False), row.get("rate_limited", False)
+    if type(disabled) is not bool or type(limited) is not bool or not (disabled or limited):
+        return True
+    if "dispatchable" in row and row["dispatchable"] != 0:
+        return True
+    origin = row.get("dispatchable_source")
+    return origin is not None and (type(origin) is not str or not origin or len(origin) > 1024)
+
+
 def _capacity_event_body(workspace: str, body: Any) -> dict[str, Any]:
     """Allow only aggregate host capacity facts on a workspace's public channel."""
     if not isinstance(body, dict) or set(body) != {"workspace", "scope_id", "revision", "capacity"}:
@@ -232,22 +255,56 @@ def _capacity_event_body(workspace: str, body: Any) -> dict[str, Any]:
         or type(capacity.get("revision")) is not int or capacity["revision"] != revision
     ):
         raise ValueError("capacity event resource or workspace identity mismatch")
-    totals = {"platform_limit", "subscription_limit", "reserved", "occupied", "unknown_holds", "dispatchable"}
-    meta = {"scope", "scope_id", "revision", "observed_at", "observation_mode", "pools", "unknown"}
+    totals = {"platform_limit", "subscription_limit", "reserved", "occupied", "unknown_holds", "local_upper_bound", "dispatchable", "external_holds"}
+    meta = {"scope", "scope_id", "revision", "observed_at", "observation_mode", "pools", "unknown", "subjects"}
     if set(capacity) - (meta | totals) or any(
         count is not None and (type(count) is not int or count < 0)
         for count in (capacity.get(key) for key in totals)
     ):
         raise ValueError("invalid shared capacity totals")
-    pool_fields = {"pool_id", "source", "limit", "reserved", "occupied", "unknown_holds", "dispatchable", "observed_at"}
+    pool_fields = {
+        "pool_id",
+        "source",
+        "limit",
+        "reserved",
+        "occupied",
+        "unknown_holds",
+        "local_upper_bound",
+        "dispatchable",
+        "dispatchable_source",
+        "subscription_limit",
+        "observed_at",
+        "rate_limited",
+        "disabled",
+        "external_holds",
+        "aliases",
+    }
+
+    def nested_rejected(row: object, allowed: set[str]) -> bool:
+        if not isinstance(row, dict) or set(row) - allowed:
+            return True
+        for key, value in row.items():
+            if value is None:
+                continue
+            if key in {"rate_limited", "disabled"}:
+                if type(value) is not bool:
+                    return True
+                continue
+            if key == "aliases":
+                if type(value) is not list or any(type(item) is not str or not item or len(item) > 64 for item in value):
+                    return True
+                continue
+            if type(value) is bool or type(value) not in (int, float, str):
+                return True
+        return False
+
     for name, allowed in (("pools", pool_fields), ("unknown", {"field", "source"})):
         rows = capacity.get(name)
-        if not isinstance(rows, list) or any(
-            not isinstance(row, dict) or set(row) - allowed
-            or any(value is not None and type(value) not in (int, float, str) for value in row.values())
-            for row in rows
-        ):
+        if not isinstance(rows, list) or any(nested_rejected(row, allowed) for row in rows):
             raise ValueError("capacity projection contains unsupported nested facts")
+    subject_rows = capacity.get("subjects", [])
+    if not isinstance(subject_rows, list) or any(_subject_rejected(row) for row in subject_rows):
+        raise ValueError("capacity projection contains unsupported nested facts")
     if type(capacity.get("observed_at")) not in (int, float) or not isinstance(capacity.get("observation_mode"), str):
         raise ValueError("capacity projection is missing its observation")
     if len(json.dumps(body, ensure_ascii=True, allow_nan=False)) > 128 * 1024:

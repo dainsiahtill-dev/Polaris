@@ -6,8 +6,12 @@ two and maps ordinary entry arguments; it has no task store or execution loop.
 
 from __future__ import annotations
 
+import json
 import os
+import sqlite3
+import stat
 import time
+from contextlib import closing
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -133,6 +137,138 @@ def engineering_limits(settings: Settings) -> RunLimits:
     return RunLimits(deadline, server.engineering_max_output_bytes, server.engineering_max_tool_output_bytes)
 
 
+
+_CAPACITY_ENV = "KERNELONE_ENGINEERING_SHARED_CAPACITY_ROOT"
+
+
+def host_shared_capacity_root() -> Path:
+    """Host ledger location. A project workspace is never the capacity authority."""
+    raw = os.environ.get(_CAPACITY_ENV, "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    instance_home = os.environ.get("KERNELONE_INSTANCE_HOME", "").strip()
+    base = Path(instance_home).expanduser() if instance_home else Path.home() / ".polaris" / "instances"
+    return base.parent / "engineering-shared-capacity"
+
+
+def _default_capacity_policy() -> dict[str, Any]:
+    pools: dict[str, dict[str, Any]] = {}
+    try:
+        from polaris.kernelone.llm.runtime_config import get_provider_max_concurrency, get_runtime_config_manager
+
+        config = get_runtime_config_manager()._load_config()
+        providers = config.get("providers")
+        names: list[str] = []
+        if isinstance(providers, dict):
+            names = [str(name).strip() for name in providers]
+        elif isinstance(providers, list):
+            for item in providers:
+                if isinstance(item, dict):
+                    names.append(str(item.get("id") or item.get("provider_id") or "").strip())
+        for name in names:
+            if not name or not name.isprintable() or len(name) > 80:
+                continue
+            limit = int(get_provider_max_concurrency(name))
+            if limit < 1:
+                continue
+            pools[name] = {"limit": limit, "source": "host:llm-config"}
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+        pools = {}
+    if not pools:
+        pools = {"engineering": {"limit": 1, "source": "host:no-provider-concurrency"}}
+    return {"pools": pools}
+
+
+_AUTO_CAPACITY_SOURCES = frozenset({"host:llm-config", "host:no-provider-concurrency"})
+
+
+def _auto_capacity_policy(document: object) -> bool:
+    if not isinstance(document, dict) or set(document) != {"pools"}:
+        return False
+    pools = document.get("pools")
+    if not isinstance(pools, dict) or not pools:
+        return False
+    for spec in pools.values():
+        if not isinstance(spec, dict) or set(spec) != {"limit", "source"}:
+            return False
+        if spec.get("source") not in _AUTO_CAPACITY_SOURCES or type(spec.get("limit")) is not int:
+            return False
+    return True
+
+
+def _active_capacity_pools(root: Path) -> set[str] | None:
+    database = root / "capacity.sqlite3"
+    if not database.exists():
+        return set()
+    try:
+        entry = database.lstat()
+        if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+            return None
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            return {row[0] for row in db.execute("SELECT DISTINCT pool_id FROM leases WHERE state!='released'")}
+    except (OSError, sqlite3.Error):
+        return None
+
+
+def _refresh_auto_capacity_policy(root: Path) -> None:
+    """Follow current provider concurrency for an untouched host policy.
+
+    This records a host allocation. It does not write an account remainder.
+    """
+    policy = root / "policy.json"
+    try:
+        entry = policy.lstat()
+        if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1 or entry.st_uid != os.geteuid():
+            return
+        current = json.loads(policy.read_text(encoding="utf-8"))
+        if not _auto_capacity_policy(current):
+            return
+        desired = _default_capacity_policy()
+        retained = _active_capacity_pools(root)
+        if retained is None:
+            retained = set(current["pools"])
+        for name, spec in current["pools"].items():
+            if name in retained and name not in desired["pools"]:
+                desired["pools"][name] = spec
+        if desired == current:
+            return
+        temporary = policy.with_name("policy.json.refresh")
+        if temporary.exists():
+            temporary.unlink()
+        descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(desired, ensure_ascii=False) + "\n")
+        os.replace(temporary, policy)
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return
+
+
+def open_host_shared_capacity(root: Path) -> Any:
+    """Open the host ledger. An auto policy follows provider concurrency; caller slots are not used."""
+    from polaris.infrastructure.db.adapters.sqlite_adapter import SqliteAdapter
+    from polaris.kernelone.resource.shared_capacity import SharedCapacityStore
+
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    root.chmod(0o700)
+    policy = root / "policy.json"
+    if not policy.exists():
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        try:
+            descriptor = os.open(policy, flags, 0o600)
+        except FileExistsError:
+            descriptor = None
+        if descriptor is not None:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(_default_capacity_policy(), ensure_ascii=False) + "\n")
+    else:
+        _refresh_auto_capacity_policy(root)
+    adapter = SqliteAdapter()
+    if not (root / "capacity.sqlite3").exists():
+        return SharedCapacityStore.provision(root, sqlite_adapter=adapter)
+    return SharedCapacityStore(root, sqlite_adapter=adapter)
+
+
 def _prepare_model_runtime(settings: Settings, workspace: Path) -> None:
     """Reuse existing global K1 binding/config owners without full legacy DI."""
     from polaris.infrastructure.llm.provider_bootstrap import inject_kernelone_provider_runtime
@@ -155,18 +291,19 @@ def create_engineering_service(
     _prepare_model_runtime(settings, workspace)
     from polaris.delivery.ws.engineering_events import publish_engineering_event
 
-    capacity_root = os.environ.get("KERNELONE_ENGINEERING_SHARED_CAPACITY_ROOT")
-    capacity_admission = None
-    if capacity_root is not None:
-        from polaris.cells.roles.runtime.public.engineering_service import EngineeringCapacityAdmission
-        from polaris.infrastructure.db.adapters.sqlite_adapter import SqliteAdapter
+    from polaris.cells.roles.runtime.public.engineering_service import EngineeringCapacityAdmission
+
+    transport = None
+    if settings.nats.enabled:
         from polaris.infrastructure.messaging.nats.shared_capacity import CapacityJetStreamTransport
 
-        capacity_admission = EngineeringCapacityAdmission.from_host(
-            Path(capacity_root),
-            sqlite_adapter=SqliteAdapter(),
-            transport=CapacityJetStreamTransport() if settings.nats.enabled else None,
-        )
+        transport = CapacityJetStreamTransport()
+    capacity_root = host_shared_capacity_root()
+    capacity_admission = EngineeringCapacityAdmission(
+        lambda: open_host_shared_capacity(capacity_root),
+        transport=transport,
+        refresh=lambda: _refresh_auto_capacity_policy(capacity_root),
+    )
 
     def current_profile(row: dict[str, Any]) -> PermissionScope:
         profile_id = row.get("permission_profile_id")
@@ -188,6 +325,7 @@ def create_engineering_service(
         counterexample_refs=settings.server.engineering_counterexample_refs,
         retain_verified_candidate=settings.server.engineering_retain_verified_candidate,
         event_publisher=publish_engineering_event if settings.nats.enabled else None,
+        host_persistence_check=settings.server.engineering_persistence_check,
     )
 
 

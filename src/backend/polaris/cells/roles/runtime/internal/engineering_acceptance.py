@@ -18,6 +18,7 @@ its measurement tool — never another implicit default.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections import Counter
@@ -260,6 +261,167 @@ def current_browser_capture(observation: Mapping[str, Any]) -> dict[str, Any] | 
     return result
 
 
+
+_CANDIDATE_GOAL_MARKER = "## Candidate and original goal\n"
+
+
+def host_candidate_version(instruction: str) -> str | None:
+    """Read the acceptance attempt stamped by the host into a frozen QA instruction."""
+    index = instruction.find(_CANDIDATE_GOAL_MARKER)
+    if index < 0:
+        return None
+    try:
+        identity = json.loads(instruction[index + len(_CANDIDATE_GOAL_MARKER):].strip())
+    except json.JSONDecodeError:
+        return None
+    version = identity.get("acceptance_attempt_id") if isinstance(identity, dict) else None
+    if not isinstance(version, str) or not version or any(char in version for char in "\0\n\r"):
+        return None
+    return version
+
+
+def historical_candidate_close_block(
+    *,
+    content_hash_matches: bool,
+    reviewed_version: str | None,
+    current_version: str | None,
+    historical_report: bool,
+) -> str | None:
+    """A matching file hash is not a current candidate version."""
+    if not content_hash_matches:
+        return None
+    if historical_report:
+        return "a hash-matching historical report cannot close the current candidate"
+    if not reviewed_version or not current_version:
+        return "QA approval is not bound to the current candidate version"
+    if reviewed_version != current_version:
+        return "QA approval is bound to an older candidate version"
+    return None
+
+
+
+_REOPEN_MARKERS = ("重新打开", "重开")
+_MUTATION_MARKERS = ("编辑", "保存")
+
+
+_CALLER_PERSISTENCE_KEYS = frozenset(
+    {"persistence_check", "persistence_entry", "persistence-entry", "host_persistence_check"}
+)
+
+
+def reject_caller_persistence_override(values: Mapping[str, Any]) -> None:
+    """A request may not name the reopen pin or its entry file."""
+    found = _CALLER_PERSISTENCE_KEYS.intersection(values)
+    context = values.get("context")
+    if isinstance(context, Mapping):
+        found |= _CALLER_PERSISTENCE_KEYS.intersection(context)
+    if found:
+        raise ValueError("persistence check is host-declared and cannot be supplied by the request")
+
+
+def bind_host_persistence_check(
+    instruction: str, required_checks: tuple[str, ...], host_declared: str | None
+) -> str | None:
+    """Pin only the host setting when this goal declares save and reopen."""
+    if host_declared is None or not any(
+        clause_requires_retained_state(clause) for clause in extract_goal_clauses(instruction)
+    ):
+        return None
+    if (
+        not isinstance(host_declared, str)
+        or not host_declared.strip()
+        or host_declared != host_declared.strip()
+        or "\n" in host_declared
+        or "\r" in host_declared
+        or "\0" in host_declared
+    ):
+        raise ValueError("host persistence check must be one nonempty command line")
+    if host_declared not in required_checks:
+        return None
+    return host_declared
+
+
+def clause_requires_retained_state(clause: str) -> bool:
+    """A declared edit/save/reopen obligation, not a page-open demonstration."""
+    reopen = any(marker in clause for marker in _REOPEN_MARKERS) or re.search(r"\breopen\b", clause, re.I)
+    mutate = any(marker in clause for marker in _MUTATION_MARKERS) or re.search(r"\b(?:edit|save)\b", clause, re.I)
+    return bool(reopen and mutate)
+
+
+_HOST_CHECK_ID = re.compile(r"^verification-\d+-\d+$")
+_MARKER_PRINTER = re.compile(
+    r"(?is)(?:^|\b)(?:echo|printf)\b.*persistence:\s*retained|python(?:3)?\s+-c\b.*persistence:\s*retained"
+)
+
+
+def _observation_command(observation: Mapping[str, Any]) -> str:
+    content = observation.get("content")
+    if not isinstance(content, str):
+        return ""
+    try:
+        parsed = json.loads(content)
+    except ValueError:
+        return ""
+    if not isinstance(parsed, dict):
+        return ""
+    card = parsed.get("command_card")
+    if isinstance(card, dict) and isinstance(card.get("command"), str):
+        return card["command"]
+    command = parsed.get("command")
+    return command if isinstance(command, str) else ""
+
+
+def _content_records_retained(content: object) -> bool:
+    if not isinstance(content, str):
+        return False
+    if re.search(r"(?m)^persistence: retained$", content):
+        return True
+    try:
+        parsed = json.loads(content)
+    except ValueError:
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    return parsed.get("persistence") == "retained"
+
+
+def host_retained_stamp(load_stdout: str, nonce: str) -> str | None:
+    """Host receipt after its own reopen read. Printed marker text is not evidence."""
+    if not nonce or load_stdout.strip() != nonce:
+        return None
+    return json.dumps(
+        {"persistence": "retained", "probe_sha256": hashlib.sha256(nonce.encode("utf-8")).hexdigest()},
+        ensure_ascii=False,
+    )
+
+
+def merge_host_retained_stamp(content: str, stamp: str) -> str:
+    """Attach the host stamp beside the command card. Do not copy command stdout into it."""
+    payload = json.loads(stamp)
+    try:
+        existing = json.loads(content)
+    except ValueError:
+        existing = {"command_output": content}
+    if not isinstance(existing, dict):
+        existing = {"command_output": content}
+    existing["persistence"] = payload["persistence"]
+    existing["probe_sha256"] = payload["probe_sha256"]
+    return json.dumps(existing, ensure_ascii=False)
+
+
+def observation_records_retained_state(observation: Mapping[str, Any]) -> bool:
+    """Host verification check only. A model command or file body is not a receipt."""
+    if observation.get("tool") != "execute_command":
+        return False
+    call_id = observation.get("call_id")
+    if not isinstance(call_id, str) or _HOST_CHECK_ID.fullmatch(call_id) is None:
+        return False
+    command = _observation_command(observation)
+    if command and _MARKER_PRINTER.search(command):
+        return False
+    return _content_records_retained(observation.get("content"))
+
+
 def require_observed_clause_evidence(
     findings: Sequence[ClauseFinding],
     *,
@@ -267,6 +429,7 @@ def require_observed_clause_evidence(
     checks: Sequence[Mapping[str, Any]],
     frame_seq: int,
     report_turn_seq: int,
+    goal_clauses: Sequence[str] = (),
 ) -> None:
     """Resolve passing citations against host checks and earlier observations from this QA frame."""
     identities: Counter[str] = Counter()
@@ -276,11 +439,18 @@ def require_observed_clause_evidence(
         for event in events
         if frame_seq < event["seq"] < report_turn_seq and event["role"] == "qa" and event["kind"] == "tool_observed"
     ]
+    by_call: dict[str, Mapping[str, Any]] = {}
+    host_checks: dict[str, Mapping[str, Any]] = {}
+    for item in checks:
+        identity = item.get("call_id")
+        if isinstance(identity, str) and identity:
+            host_checks.setdefault(identity, item)
     for observation in (*checks, *observations):
         identity = observation.get("call_id")
         if not isinstance(identity, str) or not identity:
             continue
         identities[identity] += 1
+        by_call.setdefault(identity, observation)
         if observation.get("tool") == "browser_observe" and current_browser_capture(observation) is None:
             continue
         if (
@@ -308,6 +478,14 @@ def require_observed_clause_evidence(
             }
             if any(not token.startswith(_NATIVE_ID_MARKERS) for token in references):
                 references = set()
+        resolved = _clause_reference(finding.clause, goal_clauses) if goal_clauses else []
+        if any(clause_requires_retained_state(clause) for clause in resolved) and not any(
+            observation_records_retained_state(host_checks[ref]) for ref in references if ref in host_checks
+        ):
+            raise ValueError(
+                f"Clause {finding.clause!r} requires retained state after edit, save, and reopen. "
+                "A page that opens is not that receipt."
+            )
         if not references or any(ref not in usable or identities[ref] != 1 for ref in references):
             # 点名具体不可用的引用：旧版只报条款号，模型只能猜，于是把整份矩阵
             # 退成 unknown（实测 L1-06 一份 12 条全 pass 的完整矩阵被拒，只因

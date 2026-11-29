@@ -493,6 +493,151 @@ async def test_native_observation_journal_failure_does_not_resend_provider(
 
 
 
+def test_live_capacity_projection_with_rate_limit_can_publish(isolated_workspace: Path) -> None:
+    from polaris.cells.roles.runtime.internal.engineering_capacity_admission import EngineeringCapacityAdmission
+    from polaris.delivery.ws.engineering_events import engineering_event_envelope
+    from polaris.kernelone.resource.shared_capacity import (
+        CapacityProjection,
+        CapacityRealtimeBinding,
+        CapacitySnapshot,
+    )
+
+    scope_id = "cd" * 16
+    projection = CapacityProjection(
+        pools=[CapacitySnapshot("throttled", 2, "host:throttled", 0, 0, 0, 2, True)],
+        leases={},
+        revision=3,
+        realtime=CapacityRealtimeBinding(scope_id, "nats://127.0.0.1:4222"),
+    )
+    capacity = EngineeringCapacityAdmission._aggregate(type("Holder", (), {"_events": None})(), projection)
+    body = {
+        "workspace": str(isolated_workspace),
+        "scope_id": scope_id,
+        "revision": projection.revision,
+        "capacity": capacity,
+    }
+    subject, envelope = engineering_event_envelope(
+        {"workspace": str(isolated_workspace), "kind": "capacity.changed", "created_at": 12.5, "payload": body}
+    )
+    assert subject.endswith(".status.capacity")
+    assert envelope.payload["capacity"]["pools"][0]["rate_limited"] is True
+
+
+def test_live_capacity_projection_with_disabled_pool_can_publish(isolated_workspace: Path) -> None:
+    from polaris.cells.roles.runtime.internal.engineering_capacity_admission import EngineeringCapacityAdmission
+    from polaris.delivery.ws.engineering_events import engineering_event_envelope
+    from polaris.kernelone.resource.shared_capacity import (
+        CapacityProjection,
+        CapacityRealtimeBinding,
+        CapacitySnapshot,
+    )
+
+    scope_id = "ef" * 16
+    projection = CapacityProjection(
+        pools=[CapacitySnapshot("retired", 2, "host:retired", 0, 1, 0, 1, False, (), True)],
+        leases={},
+        revision=4,
+        realtime=CapacityRealtimeBinding(scope_id, "nats://127.0.0.1:4222"),
+    )
+    capacity = EngineeringCapacityAdmission._aggregate(type("Holder", (), {"_events": None})(), projection)
+    assert capacity["pools"][0]["disabled"] is True
+    assert capacity["pools"][0]["dispatchable"] == 0
+    assert "停用" in capacity["pools"][0]["dispatchable_source"]
+    assert "limited_until" not in capacity["pools"][0]
+    body = {
+        "workspace": str(isolated_workspace),
+        "scope_id": scope_id,
+        "revision": projection.revision,
+        "capacity": capacity,
+    }
+    subject, envelope = engineering_event_envelope(
+        {"workspace": str(isolated_workspace), "kind": "capacity.changed", "created_at": 12.5, "payload": body}
+    )
+    assert subject.endswith(".status.capacity")
+    assert envelope.payload["capacity"]["pools"][0]["disabled"] is True
+    bad = {**body, "capacity": {**capacity, "pools": [{**capacity["pools"][0], "disabled": "yes"}]}}
+    with pytest.raises(ValueError):
+        engineering_event_envelope(
+            {"workspace": str(isolated_workspace), "kind": "capacity.changed", "created_at": 12.5, "payload": bad}
+        )
+
+
+def test_live_capacity_projection_can_publish_other_instance_holds(isolated_workspace: Path) -> None:
+    from polaris.cells.roles.runtime.internal.engineering_capacity_admission import EngineeringCapacityAdmission
+    from polaris.delivery.ws.engineering_events import engineering_event_envelope
+    from polaris.kernelone.resource.shared_capacity import (
+        CapacityProjection,
+        CapacityRealtimeBinding,
+        CapacitySnapshot,
+    )
+
+    scope_id = "cd" * 16
+    projection = CapacityProjection(
+        pools=[CapacitySnapshot("physical", 2, "host:physical", 0, 1, 0, 1, False, (), False, 1)],
+        leases={},
+        revision=6,
+        realtime=CapacityRealtimeBinding(scope_id, "nats://127.0.0.1:4222"),
+    )
+    capacity = EngineeringCapacityAdmission._aggregate(type("Holder", (), {"_events": None})(), projection)
+    assert capacity["external_holds"] == 1
+    assert capacity["pools"][0]["external_holds"] == 1
+    body = {
+        "workspace": str(isolated_workspace),
+        "scope_id": scope_id,
+        "revision": projection.revision,
+        "capacity": capacity,
+    }
+    _subject, envelope = engineering_event_envelope(
+        {"workspace": str(isolated_workspace), "kind": "capacity.changed", "created_at": 12.5, "payload": body}
+    )
+    assert envelope.payload["capacity"]["external_holds"] == 1
+    bad = {**body, "capacity": {**capacity, "external_holds": -1}}
+    with pytest.raises(ValueError):
+        engineering_event_envelope(
+            {"workspace": str(isolated_workspace), "kind": "capacity.changed", "created_at": 12.5, "payload": bad}
+        )
+
+
+def test_live_capacity_projection_with_subject_hold_can_publish(isolated_workspace: Path) -> None:
+    from polaris.cells.roles.runtime.internal.engineering_capacity_admission import EngineeringCapacityAdmission
+    from polaris.delivery.ws.engineering_events import engineering_event_envelope
+    from polaris.kernelone.resource.shared_capacity import (
+        CapacityProjection,
+        CapacityRealtimeBinding,
+        CapacitySnapshot,
+        CapacitySubject,
+    )
+
+    scope_id = "ab" * 16
+    projection = CapacityProjection(
+        pools=[CapacitySnapshot("physical", 2, "host:physical", 0, 1, 0, 1)],
+        leases={},
+        revision=5,
+        realtime=CapacityRealtimeBinding(scope_id, "nats://127.0.0.1:4222"),
+        subjects=(CapacitySubject("model", "acme/slow", "host:model", False, True),),
+    )
+    capacity = EngineeringCapacityAdmission._aggregate(type("Holder", (), {"_events": None})(), projection)
+    assert capacity["subjects"][0]["disabled"] is True
+    assert capacity["subjects"][0]["dispatchable"] == 0
+    assert "停用" in capacity["subjects"][0]["dispatchable_source"]
+    assert "limited_until" not in capacity["subjects"][0]
+    body = {
+        "workspace": str(isolated_workspace),
+        "scope_id": scope_id,
+        "revision": projection.revision,
+        "capacity": capacity,
+    }
+    _subject, envelope = engineering_event_envelope(
+        {"workspace": str(isolated_workspace), "kind": "capacity.changed", "created_at": 12.5, "payload": body}
+    )
+    assert envelope.payload["capacity"]["subjects"][0]["id"] == "acme/slow"
+    bad = {**body, "capacity": {**capacity, "subjects": [{**capacity["subjects"][0], "disabled": "yes"}]}}
+    with pytest.raises(ValueError):
+        engineering_event_envelope(
+            {"workspace": str(isolated_workspace), "kind": "capacity.changed", "created_at": 12.5, "payload": bad}
+        )
+
+
 def test_shared_capacity_event_rejects_foreign_or_identifying_payloads(isolated_workspace: Path) -> None:
     from polaris.delivery.ws.engineering_events import engineering_event_envelope
 

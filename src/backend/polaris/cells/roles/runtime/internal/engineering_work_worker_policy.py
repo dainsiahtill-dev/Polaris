@@ -114,6 +114,17 @@ def worker_grant(parent_instance: str, worker_instance: str) -> WorkerGrant:
     return choices[0]
 
 
+def auto_claim_grants_for_workspace(workspace: Path) -> list[WorkerGrant]:
+    pairs = [
+        WorkerGrant.model_validate(item)
+        for item in _configured_peers()
+        if isinstance(item, dict) and item.get("parent_workspace") == str(workspace) and item.get("auto_claim") is True
+    ]
+    if len({grant.worker_instance for grant in pairs}) != len(pairs) or len({grant.worker_workspace for grant in pairs}) != len(pairs):
+        raise PermissionError("host worker auto-claim targets are ambiguous")
+    return pairs
+
+
 def eligible_worker_grants(parent_instance:str,workspace:Path)->list[WorkerGrant]:
     pairs=[WorkerGrant.model_validate(item) for item in _configured_peers() if isinstance(item,dict)
            and item.get("parent_instance")==parent_instance and item.get("parent_workspace")==str(workspace)

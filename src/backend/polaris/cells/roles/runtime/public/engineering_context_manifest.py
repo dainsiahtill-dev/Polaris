@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -180,6 +181,147 @@ def query_projection_manifest(workspace: Path, reference: str, snapshot: Mapping
     result["journal_input_seq"] = cutoff
     result["journal_input_scope"] = "captured" if prepared["cutoff"] is not None else "legacy_lower_bound"
     return result
+
+
+
+_REQUIRED_TOOL = re.compile(r"(?m)^Required tool: ([A-Za-z_][A-Za-z0-9_.-]{0,64})$")
+_CURRENT_CANDIDATE = re.compile(r"Current candidate: (\S+)")
+
+
+def _message_rows(body: Mapping[str, Any]) -> list[tuple[int, str, str]]:
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return []
+    rows: list[tuple[int, str, str]] = []
+    for index, message in enumerate(messages):
+        if not isinstance(message, Mapping):
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            text = "\n".join(
+                part.get("text", "")
+                for part in content
+                if isinstance(part, Mapping) and isinstance(part.get("text"), str)
+            )
+        else:
+            text = ""
+        rows.append((index, str(message.get("role") or ""), text))
+    return rows
+
+
+def _physical_tool_names(body: Mapping[str, Any]) -> set[str]:
+    tools = body.get("tools")
+    if not isinstance(tools, list):
+        return set()
+    names: set[str] = set()
+    for item in tools:
+        if not isinstance(item, Mapping):
+            continue
+        function = item.get("function")
+        if isinstance(function, Mapping) and isinstance(function.get("name"), str):
+            names.add(function["name"])
+        elif isinstance(item.get("name"), str):
+            names.add(item["name"])
+    return names
+
+
+def prior_conclusions_from_events(events: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
+    """Host-stamped conclusions only. Generic verification detail is not a conclusion."""
+    found: list[dict[str, str]] = []
+    for event in events:
+        if event.get("kind") != "verification_completed":
+            continue
+        payload = event.get("payload")
+        binding = payload.get("input_binding") if isinstance(payload, Mapping) else None
+        seq = event.get("seq")
+        if not isinstance(binding, Mapping) or not isinstance(seq, int):
+            continue
+        version = binding.get("candidate_version")
+        conclusion = binding.get("conclusion")
+        if (
+            isinstance(version, str)
+            and version
+            and isinstance(conclusion, str)
+            and len(conclusion) >= 12
+            and "\n" not in conclusion
+            and "\r" not in conclusion
+        ):
+            found.append({"source_ref": f"event:{seq}", "old_candidate": version, "conclusion": conclusion})
+    return found
+
+
+def locate_physical_request_gaps(
+    body: Mapping[str, Any],
+    events: Sequence[Mapping[str, Any]] = (),
+    *,
+    instruction: str = "",
+    summary: str | None = None,
+    prior_conclusions: Sequence[Mapping[str, str]] | None = None,
+) -> list[dict[str, Any]]:
+    """Point at a prompt-required tool missing from the final request, or a summary reusing an old conclusion."""
+    rows = _message_rows(body)
+    present = _physical_tool_names(body)
+    gaps: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def add_missing(tool: str, source_ref: str) -> None:
+        key = ("required_tool_missing", tool, source_ref)
+        if tool in present or key in seen:
+            return
+        seen.add(key)
+        gaps.append(
+            {
+                "kind": "required_tool_missing",
+                "tool": tool,
+                "source_ref": source_ref,
+                "request_location": "tools",
+            }
+        )
+
+    for index, role, text in rows:
+        if role not in {"system", "developer"}:
+            continue
+        for tool in _REQUIRED_TOOL.findall(text):
+            add_missing(tool, f"message:{index}")
+    for tool in _REQUIRED_TOOL.findall(instruction):
+        add_missing(tool, "instruction")
+
+    user_text = "\n".join(text for _index, role, text in rows if role == "user")
+    current = _CURRENT_CANDIDATE.search(user_text)
+    current_candidate = current.group(1) if current else ""
+    if summary is None:
+        summaries = [(index, text) for index, role, text in rows if role == "assistant" and text]
+    else:
+        summaries = [(-1, summary)]
+    conclusions = list(prior_conclusions or ()) + prior_conclusions_from_events(events)
+    for item in conclusions:
+        conclusion = item.get("conclusion")
+        old = item.get("old_candidate")
+        source_ref = item.get("source_ref")
+        if not isinstance(conclusion, str) or not isinstance(old, str) or not isinstance(source_ref, str):
+            continue
+        if conclusion in user_text and (not current_candidate or current_candidate == old):
+            continue
+        for index, text in summaries:
+            if conclusion not in text:
+                continue
+            key = ("stale_conclusion", source_ref, str(index))
+            if key in seen:
+                continue
+            seen.add(key)
+            gaps.append(
+                {
+                    "kind": "stale_conclusion",
+                    "old_candidate": old,
+                    "current_candidate": current_candidate or None,
+                    "source_ref": source_ref,
+                    "request_location": "summary" if index < 0 else f"message:{index}",
+                }
+            )
+            break
+    return gaps
 
 
 def build_projection_manifest(
@@ -439,8 +581,14 @@ def build_projection_manifest(
         memory["wire_entry_count"] = count
     original = sum(node["original_tokens"] for node in nodes)
     projected = sum(node["projected_tokens"] for node in nodes)
+    physical_gaps = locate_physical_request_gaps(
+        body if isinstance(body, Mapping) else {},
+        events,
+        instruction=str(run.get("instruction") or ""),
+    )
     return {
         "schema_version": "context.projection_manifest.v1",
+        "physical_gaps": physical_gaps,
         "context_snapshot_ref": current_ref,
         "workspace": run["workspace"],
         "run_id": run["session_id"],

@@ -217,7 +217,7 @@ def test_mcp_tool_reaches_the_model_and_fails_closed(tmp_path) -> None:
 
     tools = EngineeringTools(
         tmp_path,
-        PermissionScope((tmp_path,), (), frozenset({"read_file"}), False),
+        PermissionScope((tmp_path,), (), frozenset({"read_file", "mcp__srv__echo"}), False),
         RunLimits(None, 100_000, 16_000),
         asyncio.Event(),
         mcp_call=mcp_call,
@@ -243,3 +243,52 @@ def test_mcp_tool_reaches_the_model_and_fails_closed(tmp_path) -> None:
     blocked = asyncio.run(bare.execute("c2", "mcp__srv__echo", {}))
     assert blocked.ok is False
     assert "未配置 MCP server" in str(blocked.content)
+
+
+def test_ungranted_mcp_tool_is_not_offered_or_executed(tmp_path: Path) -> None:
+    async def mcp_call(server: str, tool: str, args: dict) -> object:
+        raise AssertionError(f"ungranted MCP call {server} {tool} {args}")
+
+    tools = EngineeringTools(
+        tmp_path,
+        PermissionScope((tmp_path,), (), frozenset({"read_file"}), False),
+        RunLimits(None, 100_000, 16_000),
+        asyncio.Event(),
+        mcp_call=mcp_call,
+        mcp_tools={
+            "mcp__srv__echo": {
+                "name": "mcp__srv__echo",
+                "description": "echo",
+                "parameters": {"type": "object", "properties": {}},
+            }
+        },
+    )
+    assert all(item["function"]["name"] != "mcp__srv__echo" for item in tools.schemas())
+    blocked = asyncio.run(tools.execute("c-ungranted", "mcp__srv__echo", {"x": 1}))
+    assert blocked.ok is False
+    assert "未配置 MCP server" in str(blocked.content)
+
+
+def test_mcp_disconnect_is_a_failed_observation(tmp_path: Path) -> None:
+    async def mcp_call(server: str, tool: str, args: dict) -> object:
+        raise RuntimeError(f"{server} {tool} connection closed")
+
+    tools = EngineeringTools(
+        tmp_path,
+        PermissionScope((tmp_path,), (), frozenset({"mcp__srv__echo"}), False),
+        RunLimits(None, 100_000, 16_000),
+        asyncio.Event(),
+        mcp_call=mcp_call,
+        mcp_tools={
+            "mcp__srv__echo": {
+                "name": "mcp__srv__echo",
+                "description": "echo",
+                "parameters": {"type": "object", "properties": {}},
+            }
+        },
+    )
+    observation = asyncio.run(tools.execute("c-down", "mcp__srv__echo", {"x": 1}))
+    assert observation.ok is False
+    assert observation.tool == "mcp__srv__echo"
+    assert "connection closed" in observation.content
+    assert "external effect unknown" in observation.content

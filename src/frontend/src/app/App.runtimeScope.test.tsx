@@ -272,6 +272,8 @@ describe('App engineering-only production entry', () => {
     expect(screen.getByRole('button', { name: '工程工作台' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '调度总控' }));
     expect(await screen.findByRole('heading', { name: '调度总控' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '工作区实况', pressed: true })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '原版交互预览', pressed: false })).toBeInTheDocument();
     expect(screen.getByText('整个产品还要做什么？')).toBeInTheDocument();
     expect(screen.getByText('哪些工作今天就能同时开工？')).toBeInTheDocument();
     expect(screen.getByText('再增加一个 Agent，能让客户更早拿到什么？')).toBeInTheDocument();

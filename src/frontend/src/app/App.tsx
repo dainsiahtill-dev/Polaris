@@ -15,7 +15,7 @@ import { LauncherWorkspace } from '@/app/launcher/LauncherWorkspace';
 import { shouldEnableGlobalBenchObserver } from '@/app/runtimeScope';
 import { useRuntime } from './hooks/useRuntime';
 import { ConsoleShell, MissionControlView } from './console';
-import { resolveBoundInstanceId, resolveWorkerWorkbench } from './dispatch/boundInstance';
+import { agentOpenTarget, resolveBoundInstanceId, resolveWorkerWorkbench } from './dispatch/boundInstance';
 import { listInstances } from '@/services/instances';
 import {
   IconCompass, IconContext, IconFlask, IconFolder, IconGauge, IconInbox,
@@ -143,12 +143,16 @@ function AppContent() {
   const [agentOpenError,setAgentOpenError] = useState('');
   const openAgent = async (identity: { instance: string; workspace: string; runId: string; role?:EngineeringRole }) => {
     setAgentOpenError('');
-    if (!identity.runId || !instanceId || !identity.workspace || !identity.instance) return;
-    if (identity.instance!==instanceId || identity.workspace!==workspace) {
+    const target = agentOpenTarget({ instanceId, workspace }, identity);
+    if (target.action === 'missing') {
+      setAgentOpenError(target.message);
+      return;
+    }
+    if (target.action === 'remote') {
       try {
         const registry=await listInstances();
         const url=registry.ok && registry.data && resolveWorkerWorkbench(registry.data.instances,identity);
-        if (!url)throw new Error('实例登记未确认此 Agent 的运行工作区或工作台入口。');
+        if (!url)throw new Error('缺少绑定：实例登记没有这个 Agent 的指定工程运行。');
         window.location.assign(url.toString());
       } catch (error) {
         setAgentOpenError(error instanceof Error?error.message:'读取 Agent 实例入口失败。');

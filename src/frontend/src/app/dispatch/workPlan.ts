@@ -1,4 +1,4 @@
-import type { CapacityReading, QuotaUnknown } from './quota';
+import type { CapacityReading, QuotaUnknown, StartReading } from './quota';
 
 /** Read model for one published project plan. The server owns the answers. */
 
@@ -7,6 +7,14 @@ export const WORK_PLAN_PROMPTS = [
   '哪些工作今天就能同时开工？',
   '再增加一个 Agent，能让客户更早拿到什么？',
 ] as const;
+
+export interface ReverseBinding {
+  reference: string;
+  inputDomain: string;
+  comparison: string;
+  tolerance: string;
+  counterexamples: string[];
+}
 
 export interface WorkTask {
   id: string;
@@ -22,6 +30,7 @@ export interface WaitingTask {
   holder: string | null;
   attemptId: string | null;
   candidateSha256: string | null;
+  failureReason?: string | null;
 }
 
 export interface PublishedTask extends WorkTask, WaitingTask {
@@ -32,6 +41,10 @@ export interface DispatchTransition {
   kind: string;
   status: string;
   at: number;
+  from: string | null;
+  taskStatus: string | null;
+  taskFrom: string | null;
+  recheckedTasks: string[];
 }
 
 export interface WorkAttempt {
@@ -45,10 +58,14 @@ export interface WorkAttempt {
   capacityScope: string | null;
   leaseState: string | null;
   verdictSource: string | null;
+  conflictPath: string | null;
+  retainedVersion: string | null;
+  rejectedVersion: string | null;
   workerState: string | null;
   runStatus: string | null;
   run?: { instance: string; workspace: string; runId: string; role: 'director' };
   transitions: DispatchTransition[];
+  consumedUpstream: { id: string; status: string; candidate: string | null }[] | null;
 }
 
 export interface CompletionCriterion {
@@ -100,6 +117,7 @@ export interface WorkPlanView {
   planOutcome: 'accepted' | 'not_accepted' | null;
   goal: string | null;
   materials: string[];
+  reverse: ReverseBinding | null;
   openTasks: WorkTask[];
   openQuestions: { id: string; question: string }[];
   marginalMode: string;
@@ -109,6 +127,7 @@ export interface WorkPlanView {
   plans: PlanVersion[] | null;
   notice: string | null;
   capacity: CapacityReading | null;
+  starts: StartReading | null;
 }
 
 function record(value: unknown, label: string): Record<string, unknown> {
@@ -235,15 +254,32 @@ export function parseWorkPlanView(payload: unknown): WorkPlanView {
         capacityScope: optionalText(row.capacity_scope),
         leaseState: optionalText(row.lease_state),
         verdictSource: optionalText(row.verdict_source),
+        conflictPath: optionalText(row.conflict_path),
+        retainedVersion: optionalText(row.retained_version),
+        rejectedVersion: optionalText(row.rejected_version),
         run: parseWorkerRun(row.run),
         workerState: optionalText(worker?.state),
         runStatus: optionalText(worker?.run_status),
+        consumedUpstream: consumedUpstream(row.consumed_upstream),
         transitions: row.transitions.map((change) => {
           const event = record(change, '状态变更');
+          const prior = Object.prototype.hasOwnProperty.call(event, 'from') ? optionalText(event.from) : null;
+          const taskStatus = Object.prototype.hasOwnProperty.call(event, 'task_status')
+            ? optionalText(event.task_status)
+            : null;
+          const taskFrom = Object.prototype.hasOwnProperty.call(event, 'task_from')
+            ? optionalText(event.task_from)
+            : null;
           return {
             kind: text(event.kind, '变更类型'),
             status: text(event.status, '变更状态'),
             at: timestamp(event.at),
+            from: prior && prior.length ? prior : null,
+            taskStatus: taskStatus && taskStatus.length ? taskStatus : null,
+            taskFrom: taskFrom && taskFrom.length ? taskFrom : null,
+            recheckedTasks: Object.prototype.hasOwnProperty.call(event, 'rechecked_tasks')
+              ? stringList(event.rechecked_tasks)
+              : [],
           };
         }),
       };
@@ -271,6 +307,7 @@ export function parseWorkPlanView(payload: unknown): WorkPlanView {
     productOutcome: outcome === 'accepted' && !verified ? 'unverified' : (outcome ?? null),
     goal: typeof remaining.goal === 'string' ? remaining.goal : null,
     materials: stringList(remaining.materials),
+    reverse: parseReverse(body.pm),
     openTasks: Array.isArray(remaining.open_tasks) ? remaining.open_tasks.map(task) : [],
     openQuestions: Array.isArray(remaining.open_questions)
       ? remaining.open_questions.map(parseOpenQuestion)
@@ -287,7 +324,44 @@ export function parseWorkPlanView(payload: unknown): WorkPlanView {
           ? marginal.earlier_delivery
           : null,
     capacity,
+    starts: parseStarts(body.starts),
   };
+}
+
+
+
+function parseReverse(value: unknown): ReverseBinding | null {
+  if (value == null) return null;
+  const pm = record(value, '立项');
+  if (pm.kind == null || pm.kind === 'forward') return null;
+  if (pm.kind !== 'reverse') throw new Error('项目类型不可用');
+  const reference = text(pm.reference, '逆向只读参照');
+  const inputDomain = text(pm.input_domain, '逆向输入域');
+  const comparison = text(pm.comparison, '逆向比较方法');
+  const tolerance = text(pm.tolerance, '逆向容差');
+  const examples = pm.counterexamples;
+  if (!Array.isArray(examples) || examples.length === 0)
+    throw new Error('逆向反例不可用');
+  return {
+    reference,
+    inputDomain,
+    comparison,
+    tolerance,
+    counterexamples: examples.map((item) => text(item, '逆向反例')),
+  };
+}
+
+function consumedUpstream(value: unknown): { id: string; status: string; candidate: string | null }[] | null {
+  if (value == null) return null;
+  if (!Array.isArray(value)) throw new Error('上游结论不可用');
+  return value.map((item) => {
+    const row = record(item, '上游结论');
+    return {
+      id: text(row.id, '上游任务'),
+      status: text(row.status, '上游状态'),
+      candidate: optionalText(row.candidate_sha256),
+    };
+  });
 }
 
 function uniqueRows<T extends { id: string }>(value: unknown, parse: (row: unknown) => T): T[] {
@@ -322,6 +396,52 @@ function parseIndependentQA(value: unknown): WorkPlanView['independentQA'] {
   };
 }
 
+
+export function parseStarts(value: unknown): StartReading | null {
+  if (value == null) return null;
+  const body = record(value, '开工');
+  return {
+    confirmed: count(body.confirmed),
+    localUpperBound: count(body.local_upper_bound),
+    pairs: parseStartPairs(body.pairs),
+    unmatched: parseUnmatched(body.unmatched),
+    idleWorkers: count(body.idle_workers),
+    unknown: parseStartUnknown(body.unknown),
+    budget: optionalText(body.budget),
+  };
+}
+
+function parseStartUnknown(value: unknown): QuotaUnknown[] {
+  if (value == null) return [];
+  if (!Array.isArray(value)) throw new Error('开工来源不可用');
+  return value.map((item) => {
+    const row = record(item, '开工来源');
+    return { field: text(row.field, '开工字段'), source: text(row.source, '开工来源') };
+  });
+}
+
+function parseStartPairs(value: unknown): StartReading['pairs'] {
+  if (value == null) return [];
+  if (!Array.isArray(value)) throw new Error('开工配对不可用');
+  return value.map((item) => {
+    const row = record(item, '开工配对');
+    return {
+      taskId: text(row.task_id, '开工任务'),
+      workerInstance: text(row.worker_instance, '开工执行者'),
+      poolId: text(row.pool_id, '开工配额池'),
+    };
+  });
+}
+
+function parseUnmatched(value: unknown): StartReading['unmatched'] {
+  if (value == null) return [];
+  if (!Array.isArray(value)) throw new Error('未开工原因不可用');
+  return value.map((item) => {
+    const row = record(item, '未开工原因');
+    return { taskId: text(row.task_id, '未开工任务'), reason: text(row.reason, '未开工原因') };
+  });
+}
+
 export function parseCapacity(value: unknown): CapacityReading | null {
   if (value == null) return null;
   const body = record(value, '名额');
@@ -348,16 +468,38 @@ export function parseCapacity(value: unknown): CapacityReading | null {
         limitAtClaim: count(row.effective_limit_at_claim),
         remainderAtClaim: count(row.subscription_remainder_at_claim),
         limit: count(row.limit),
+        subscriptionLimit: count(row.subscription_limit),
         occupied: count(row.occupied),
+        localUpperBound: count(row.local_upper_bound),
         dispatchable: count(row.dispatchable),
+        dispatchableSource: optionalText(row.dispatchable_source),
         source: optionalText(row.source),
+        rateLimited: row.rate_limited === true,
+        disabled: row.disabled === true,
+        externalHolds: count(row.external_holds),
+      };
+    }),
+    subjects: uniqueRows(body.subjects, (item) => {
+      const row = record(item, '模型或角色约束');
+      const kind = row.kind;
+      if (kind !== 'model' && kind !== 'role') throw new Error('模型或角色约束不可用');
+      return {
+        id: text(row.id, '模型或角色'),
+        kind,
+        dispatchable: count(row.dispatchable),
+        dispatchableSource: optionalText(row.dispatchable_source),
+        source: optionalText(row.source),
+        rateLimited: row.rate_limited === true,
+        disabled: row.disabled === true,
       };
     }),
     subscriptionLimit: count(body.subscription_limit),
     platformLimit: count(body.platform_limit),
     reserved: count(body.reserved),
     occupied: count(body.occupied),
+    localUpperBound: count(body.local_upper_bound),
     dispatchable: count(body.dispatchable),
+    externalHolds: count(body.external_holds),
     unknown,
   };
 }
@@ -377,7 +519,20 @@ function parseWaiting(value: unknown): WaitingTask {
     holder: optionalText(row.holder),
     attemptId: optionalText(row.attempt_id),
     candidateSha256: optionalText(row.candidate_sha256),
+    failureReason: parseFailure(row.failure),
   };
+}
+
+function parseFailure(value: unknown): string | null {
+  if (value == null) return null;
+  const row = record(value, '任务失败记录');
+  const reason = optionalText(row.reason);
+  if (reason) return reason;
+  if (row.rejected === true) return 'rejected';
+  if (row.falsified != null) return 'falsified';
+  if (row.recheck != null) return 'recheck';
+  if (row.located_task_ids != null) return 'located';
+  return null;
 }
 
 function parseCriterion(value: unknown): CompletionCriterion {

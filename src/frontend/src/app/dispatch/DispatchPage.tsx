@@ -60,7 +60,7 @@ export default function DispatchPage(props: ComponentProps<typeof DispatchConsol
             </p>
           }
         >
-          <ReferencePreview />
+          <ReferencePreview onOpenAgent={props.onOpenAgent} />
         </Suspense>
       ) : (
         <DispatchConsole key={props.workspace} {...props} />

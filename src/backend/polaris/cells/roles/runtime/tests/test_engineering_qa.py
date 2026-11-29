@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any
@@ -157,6 +158,15 @@ async def test_required_qa_reads_actual_file_cannot_write_and_reports_native_dec
     assert row["status"] == "completed" and row["verification"] == "passed", row
     assert row["require_qa"] is True and row["qa_verdict"] == "approved"
     assert row["project_outcome"] == "accepted" and row["acceptance_basis"] == "independent_qa"
+    qa_bounds = [
+        event
+        for event in service.store.load_events("qa-task", kinds=("role_execution_bound",), role="qa")
+        if event["payload"].get("write_roots") == [] and event["payload"].get("network_allowed") is False
+    ]
+    assert qa_bounds
+    assert "write_file" not in qa_bounds[-1]["payload"]["enabled_tools"]
+    linked = service.store.load_events("qa-task", kinds=("role_cancellation_linked",), role="qa")
+    assert linked and linked[-1]["payload"]["independent_event"] is True
     assert (isolated_workspace / "value.txt").read_text(encoding="utf-8") == "2"
     events = service.store.load_events("qa-task")
     denied = [
@@ -281,6 +291,48 @@ async def test_default_checks_only_outcome_does_not_fake_qa(
     assert row["project_outcome"] == "accepted" and row["acceptance_basis"] == "checks_only"
     assert row["qa_verdict"] == "not_run" and row["require_qa"] is False
     assert len(scripted_provider.requests) == 1
+    capability = service.store.load_events("qa-task", kinds=("filesystem_capability_asserted",))
+    assert len(capability) == 1
+    assert capability[0]["payload"]["hypothesis_id"] == "workspace_io_bounded"
+    assert capability[0]["payload"]["status"] in {"unsupported", "unverified", "unknown"}
+    assert capability[0]["payload"]["io_timeout_enforced"] != "true"
+
+async def test_stored_instruction_change_cannot_keep_checks_only_acceptance(
+    isolated_workspace: Path,
+    scripted_provider: ScriptedProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (isolated_workspace / "value.txt").write_text("2", encoding="utf-8")
+    service = _service(isolated_workspace, scripted_provider, monkeypatch, required=False)
+    scripted_provider.enqueue_json(_text("Ready."))
+    row, _limits = await _run(service)
+    sent = "The artifact must contain value2. Independently review real implementation."
+    wire = json.dumps(scripted_provider.requests[0]["body"], ensure_ascii=False)
+    assert sent in wire
+    sent_events = service.store.load_events("qa-task", kinds=("instruction_sent",))
+    assert len(sent_events) == 1
+    assert sent_events[0]["payload"]["sha256"] == hashlib.sha256(sent.encode("utf-8")).hexdigest()
+    assert sent_events[0]["payload"]["sha256"] != hashlib.sha256(wire.encode("utf-8")).hexdigest()
+    assert row["project_outcome"] == "accepted" and row["acceptance_basis"] == "checks_only"
+
+    database = isolated_workspace / ".polaris/runtime/engineering/sessions.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE runs SET instruction=? WHERE session_id=?",
+            ("A different stored goal.", "qa-task"),
+        )
+    changed = service.snapshot("qa-task", workspace=isolated_workspace)
+    assert changed["project_outcome"] == "unknown"
+    assert changed["acceptance_basis"] is None
+
+    with sqlite3.connect(database) as connection:
+        connection.execute("UPDATE runs SET instruction=? WHERE session_id=?", (sent, "qa-task"))
+    restored = service.snapshot("qa-task", workspace=isolated_workspace)
+    assert restored["project_outcome"] == "accepted" and restored["acceptance_basis"] == "checks_only"
+    with sqlite3.connect(database) as connection:
+        connection.execute("DELETE FROM events WHERE session_id=? AND kind='instruction_sent'", ("qa-task",))
+    legacy = service.snapshot("qa-task", workspace=isolated_workspace)
+    assert legacy["project_outcome"] == "accepted" and legacy["acceptance_basis"] == "checks_only"
 
 
 async def test_explicit_empty_report_grant_cannot_admit_required_qa(

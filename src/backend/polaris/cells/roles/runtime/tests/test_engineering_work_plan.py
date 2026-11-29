@@ -8,7 +8,11 @@ from typing import Any
 
 import pytest
 from polaris.cells.roles.runtime.internal.engineering_session import EngineeringSessionConflictError, WorkspaceBusyError
-from polaris.cells.roles.runtime.internal.engineering_work_plan import judge_work
+from polaris.cells.roles.runtime.internal.engineering_work_plan import (
+    compile_customer_goal,
+    freeze_work_plan,
+    judge_work,
+)
 from polaris.cells.roles.runtime.public.contracts.engineering_run import (
     PermissionScope,
     RoleRunCommand,
@@ -340,6 +344,52 @@ def test_plan_rejects_missing_criterion_cycle_bad_input_and_shared_boundary(isol
     assert _view(service)["published"] is False
 
 
+def test_configured_host_pool_rejects_caller_slots_without_admission(isolated_workspace: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KERNELONE_ENGINEERING_SHARED_CAPACITY_ROOT", "/host/shared-capacity")
+    service = _service(isolated_workspace)
+    digest = _publish(service)["plan_sha256"]
+    with pytest.raises(PermissionError, match="caller slots are not authority"):
+        _claim(service, digest, "skeleton-ik", "unmanaged")
+
+
+def test_claims_bind_distinct_runtime_directories_and_replay_keeps_the_first(isolated_workspace: Any) -> None:
+    from pathlib import Path
+
+    service = _service(isolated_workspace)
+    digest = _publish(service)["plan_sha256"]
+    parent = Path(service.workspace).resolve()
+    first = _claim(service, digest, "skeleton-ik", "claim-a")
+    second = _claim(service, digest, "frozen-skin", "claim-b")
+    runtime = parent / ".polaris" / "runtime"
+    bound: list[Path] = []
+    for result, attempt in ((first, "claim-a"), (second, "claim-b")):
+        recorded = next(item for item in result["view"]["attempts"] if item["attempt_id"] == attempt)
+        path = Path(result["isolated_workspace"]).resolve()
+        assert path == Path(recorded["isolated_workspace"]).resolve()
+        assert path != parent
+        assert runtime in path.parents
+        assert path.is_dir()
+        marker = path / "CLAIM.json"
+        assert marker.read_text(encoding="utf-8").endswith("\n")
+        bound.append(path)
+    assert bound[0] != bound[1]
+    claims = runtime / "engineering" / "claims"
+    assert {item.name for item in claims.iterdir()} == {"claim-a", "claim-b"}
+    import json
+
+    with sqlite3.connect(service.store.database_path) as connection:
+        raw = connection.execute("SELECT state_json FROM engineering_work_plans WHERE plan_sha256=?", (digest,)).fetchone()[0]
+    stored = json.loads(raw)["attempts"]
+    assert {item["workspace"] for item in stored.values()} == {str(service.workspace)}
+    assert stored["claim-a"]["workspace"] == str(service.workspace)
+    marker_bytes = (bound[0] / "CLAIM.json").read_bytes()
+    replay = _claim(service, digest, "skeleton-ik", "claim-a")
+    assert replay["replayed"] is True
+    assert Path(replay["isolated_workspace"]).resolve() == bound[0]
+    assert (bound[0] / "CLAIM.json").read_bytes() == marker_bytes
+    assert {item.name for item in claims.iterdir()} == {"claim-a", "claim-b"}
+
+
 def test_one_task_has_one_winner_and_slots_limit_parallel_claims(isolated_workspace: Any) -> None:
     service = _service(isolated_workspace)
     digest = _publish(service)["plan_sha256"]
@@ -379,6 +429,43 @@ def test_one_task_has_one_winner_and_slots_limit_parallel_claims(isolated_worksp
     assert second["replayed"] is False
     with pytest.raises(ValueError, match="pool slots"):
         _claim(roomy, roomy_digest, "fixed-paint", "room-3", slots=True, pool="pool-room")
+
+
+
+def test_one_more_agent_is_pointed_at_the_longest_unfinished_chain(isolated_workspace: Any) -> None:
+    """One extra agent should take the ready task on the longest remaining chain, not the first card."""
+    plan = {
+        "schema": "engineering.work-plan.v1",
+        "project": "critical-path",
+        "pm": {
+            "goal": "客户能编辑并保存",
+            "materials": ["冻结设计"],
+            "completion_criteria": [{"id": "edit", "statement": "客户能编辑这只生物"}],
+        },
+        "tasks": [
+            _task("leaf", "verification", "短支线核对", outputs=("leaf-out",)),
+            _task("spine", "research", "关键链起点", outputs=("spine-out",), question="关键链如何开始？"),
+            _task("mid", "verification", "关键链中段", outputs=("mid-out",), inputs=("spine-out",), depends=("spine",)),
+            _task("tail", "integration", "关键链集成", outputs=("product",), inputs=("mid-out",), depends=("mid",)),
+            _task(
+                "accept-product",
+                "acceptance",
+                "客户路径验收",
+                outputs=("verdict",),
+                inputs=("product",),
+                depends=("tail",),
+                covers=("edit",),
+            ),
+        ],
+    }
+    view = _publish(_service(isolated_workspace), plan, key="critical")["view"]
+    marginal = view["questions"][2]["answer"]
+    assert marginal["mode"] == "independent"
+    assert marginal["useful"] is True
+    assert marginal["task_ids"] == ["spine", "leaf"]
+    assert marginal["earlier_delivery"].startswith("先领取「关键链起点」")
+    assert "最长未完成依赖链" in marginal["earlier_delivery"]
+    assert "短支线核对" in marginal["earlier_delivery"]
 
 
 def test_hundred_cards_still_wait_on_one_upstream(isolated_workspace: Any) -> None:
@@ -607,14 +694,39 @@ def test_work_plan_snapshot_keeps_accepted_tasks_and_attempt_history(isolated_wo
     (attempt,) = view["attempts"]
     assert (attempt["attempt_id"], attempt["pool_id"], attempt["agent_id"]) == ("alpha-1", "shared", "alpha")
     assert [step["status"] for step in attempt["transitions"]] == ["reserved", "submitted", "accepted"]
+    assert [step["from"] for step in attempt["transitions"]] == [None, "reserved", "submitted"]
+    assert [step["task_status"] for step in attempt["transitions"]] == ["claimed", "submitted", "accepted"]
+    assert [step["task_from"] for step in attempt["transitions"]] == [None, "claimed", "submitted"]
     assert [step["at"] for step in attempt["transitions"]] == sorted(step["at"] for step in attempt["transitions"])
     assert attempt["candidate_sha256"] == SHA_A
     (pool,) = view["capacity"]["pools"]
     assert (pool["reserved"], pool["offered_slots"], pool["effective_limit_at_claim"]) == (0, 4, 2)
     assert pool["subscription_remainder_at_claim"] == 2
     assert view["capacity"]["dispatchable"] is None
+    assert view["starts"]["confirmed"] == 0
+    assert view["starts"]["local_upper_bound"] == 0
+    assert view["starts"]["unknown"][0]["source"] == "没有已授权的空闲执行者"
     assert view["workspace"] == str(service.workspace)
     assert view["revision"] == 4
+
+
+def test_unreadable_worker_grant_keeps_start_count_unknown(
+    isolated_workspace: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = _service(isolated_workspace)
+    _publish(service)
+
+    def denied(_workspace: Any) -> list[Any]:
+        raise PermissionError("host worker grant is unreadable")
+
+    monkeypatch.setattr(
+        "polaris.cells.roles.runtime.internal.engineering_work_worker_policy.auto_claim_grants_for_workspace",
+        denied,
+    )
+    view = _view(service)
+    assert view["starts"]["confirmed"] is None
+    assert view["starts"]["pairs"] == []
+    assert "PermissionError" in view["starts"]["unknown"][0]["source"]
 
 
 def test_work_plan_selector_checks_both_version_identities_and_keeps_histories_separate(
@@ -1143,11 +1255,11 @@ async def test_managed_pool_claim_uses_canonical_host_limit_and_pushes_settled_c
         held = pushes[-1]
         assert held["attempts"][0]["pool_id"] == "gpu-physical"
         assert held["attempts"][0]["effective_limit_at_claim"] == 1
-        assert held["capacity"]["dispatchable"] == 0
+        assert held["capacity"]["local_upper_bound"] == 0
         _submit(service, digest, "cpu-one")
         await service.flush_events()
-        assert pushes[-1]["capacity"]["dispatchable"] == 1
-        assert _view(service)["capacity"]["dispatchable"] == 1
+        assert pushes[-1]["capacity"]["local_upper_bound"] == 1
+        assert _view(service)["capacity"]["local_upper_bound"] == 1
         assert not _claim(service, digest, "fixed-paint", "cpu-next", pool="qa")["replayed"]
         service.reconcile_work_attempt(
             workspace=isolated_workspace, plan_sha256=digest, attempt_id="cpu-next", observation="unknown"
@@ -1160,15 +1272,27 @@ async def test_managed_pool_claim_uses_canonical_host_limit_and_pushes_settled_c
             )
         still_held = _view(service, plan_sha256=digest)
         assert still_held["capacity"]["scope"] == "host_shared_pool"
-        assert still_held["capacity"]["dispatchable"] == 0
+        assert still_held["capacity"]["local_upper_bound"] == 0
         (lease,) = physical.active_leases("gpu-physical")
         physical.release(lease.identity, evidence_ref="host:verified-worker-ended")
         service.reconcile_work_attempt(
             workspace=isolated_workspace, plan_sha256=digest, attempt_id="cpu-next", observation="release_unknown"
         )
         await service.flush_events()
-        assert pushes[-1]["capacity"]["dispatchable"] == 1
+        assert pushes[-1]["capacity"]["local_upper_bound"] == 1
         policy(root, limit=512)
+        with pytest.raises(ValueError, match="capacity exhausted"):
+            service.claim_work(
+                workspace=isolated_workspace,
+                plan_sha256=digest,
+                task_id="frozen-skin",
+                agent_id="managed",
+                pool_id="coding",
+                slots=1,
+                attempt_id="account-empty",
+                subscription_observed=True,
+                subscription_remainder=0,
+            )
         large_host = service.claim_work(
             workspace=isolated_workspace,
             plan_sha256=digest,
@@ -1177,14 +1301,14 @@ async def test_managed_pool_claim_uses_canonical_host_limit_and_pushes_settled_c
             pool_id="coding",
             slots=1,
             attempt_id="larger-host",
-            subscription_observed=True,
-            subscription_remainder=0,
         )["view"]
         current_attempt = next(item for item in large_host["attempts"] if item["attempt_id"] == "larger-host")
         assert current_attempt["offered_slots"] == 1 and current_attempt["effective_limit_at_claim"] == 512
         assert current_attempt["subscription_remainder_at_claim"] is None
         assert large_host["capacity"]["platform_limit"] == 512
         assert large_host["capacity"]["subscription_limit"] is None
+        assert large_host["capacity"]["dispatchable"] is None
+        assert any(item["field"] == "dispatchable" for item in large_host["capacity"]["unknown"])
         from polaris.delivery.http.routers.engineering_runs import WorkClaimRequest
         request = WorkClaimRequest.model_validate({
             "workspace": str(isolated_workspace), "task_id": "fixed-paint", "agent_id": "managed", "pool_id": "qa",
@@ -1273,7 +1397,76 @@ async def test_adoption_routes_exclude_client_supplied_artifacts_and_parent_prof
             assert response.status_code == 422
         missing = await http.get("/v2/engineering/runs/one/worker-artifacts", params={"workspace": str(isolated_workspace)})
         assert missing.status_code == 422
+        bare = await http.post(f"{base}/submit-worker-candidate", json={"workspace": str(isolated_workspace)})
+        assert bare.status_code != 200
+        integrate = await http.post(f"{base}/integrate", json={"workspace": str(isolated_workspace)})
+        assert integrate.status_code == 422
+        assert "destination is not configured" in integrate.text
+        specified = await http.get(
+            f"/v2/engineering/runs/worker-{'ab' * 32}/worker-artifacts",
+            params={
+                "workspace": str(isolated_workspace),
+                "parent_instance": "project",
+                "verification_seq": 1,
+                "checkpoint_sha256": "a" * 64,
+            },
+        )
+        assert specified.status_code != 200
     assert not scripted_provider.requests
+
+
+
+async def test_known_version_route_rejects_a_client_destination_and_an_unconfigured_host(
+    isolated_workspace: Any, scripted_provider: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polaris.delivery.http.tests.test_engineering_runs import _app, _client, _settings
+
+    app = _app(_settings(isolated_workspace), scripted_provider, monkeypatch)
+    url = f"/v2/engineering/work-plans/{'ab' * 32}/attempts/merge-try/integrate-known-version"
+    async with _client(app) as http:
+        extra = await http.post(
+            url,
+            json={"workspace": str(isolated_workspace), "known_version": "ab" * 32, "destination": "client-picked"},
+        )
+        assert extra.status_code == 422
+        missing = await http.post(url, json={"workspace": str(isolated_workspace), "known_version": "ab" * 32})
+        assert missing.status_code == 422
+        assert "destination is not configured" in missing.text
+
+
+async def test_integrate_route_uses_only_the_configured_host_destination(
+    isolated_workspace: Any, scripted_provider: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polaris.bootstrap.config import ServerConfig, Settings
+    from polaris.cells.roles.runtime.public.engineering_service import EngineeringRunService
+    from polaris.delivery.http.tests.test_engineering_runs import _app, _client
+
+    captured: dict[str, Any] = {}
+
+    async def capture(self: EngineeringRunService, **kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {"applied": True, "destination": kwargs["destination"]}
+
+    monkeypatch.setattr(EngineeringRunService, "integrate_adopted_workers", capture)
+    monkeypatch.setattr(
+        "polaris.delivery.engineering_worker_peer.local_worker_instance",
+        lambda _workspace: "project",
+    )
+    settings = Settings(
+        workspace=isolated_workspace,
+        server=ServerConfig.model_validate({"engineering_integration_destination": "delivery"}),
+    )
+    app = _app(settings, scripted_provider, monkeypatch)
+    url = f"/v2/engineering/work-plans/{'a' * 64}/attempts/merge/integrate"
+    async with _client(app) as http:
+        refused = await http.post(url, json={"workspace": str(isolated_workspace), "destination": "client-picked"})
+        assert refused.status_code == 422
+        assert not captured
+        accepted = await http.post(url, json={"workspace": str(isolated_workspace)})
+        assert accepted.status_code == 200, accepted.text
+    assert captured["destination"] == "delivery"
+    assert captured["parent_instance"] == "project"
+    assert captured["plan_sha256"] == "a" * 64
 
 
 async def test_dispatch_ready_requires_authored_plan_and_host_delegation(
@@ -1321,6 +1514,8 @@ async def test_dispatch_ready_concurrent_clicks_keep_one_real_attempt_per_delega
     reply(scripted_provider, PM)
     reply(scripted_provider, {"tasks": tasks()})
     digest = (await author(owner))["plan_sha256"]
+    def scope(path: Any) -> PermissionScope:
+        return PermissionScope((path,), (path,), frozenset({"read_file", "write_file", "execute_command"}), False)
     grants = []
     children = {}
     names = {"project": parent}
@@ -1328,7 +1523,9 @@ async def test_dispatch_ready_concurrent_clicks_keep_one_real_attempt_per_delega
         child = isolated_workspace / worker
         child.mkdir()
         (child / "answer.txt").write_text("ok", encoding="utf-8")
-        children[worker] = EngineeringRunService(child, capacity_admission=bridge)
+        children[worker] = EngineeringRunService(
+            child, capacity_admission=bridge, permission_resolver=lambda _row, ws=child: scope(ws)
+        )
         names[worker] = child
         grants.append({
             "parent_instance": "project", "worker_instance": worker, "parent_workspace": str(parent),
@@ -1339,8 +1536,6 @@ async def test_dispatch_ready_concurrent_clicks_keep_one_real_attempt_per_delega
             "outputs": {output: "answer.txt"}, "auto_claim": True, "capabilities": [capability],
         })
     monkeypatch.setenv("KERNELONE_ENGINEERING_WORKER_PEERS", json.dumps(grants))
-    def scope(path: Any) -> PermissionScope:
-        return PermissionScope((path,), (path,), frozenset({"read_file", "write_file", "execute_command"}), False)
     limits = RunLimits(time.time() + 50, 100000, 8000)
     def resolve(instance: str) -> dict[str, Any]:
         return {"instance_id": instance, "workspace": str(names[instance]), "backend_pid": os.getpid(),
@@ -1357,6 +1552,18 @@ async def test_dispatch_ready_concurrent_clicks_keep_one_real_attempt_per_delega
             parent_instance=issuer, worker_instance=target, scope=scope(child.workspace), limits=limits, resolve_peer=resolve)
     args = dict(workspace=parent, plan_sha256=digest, local_instance=lambda _workspace: "project",
                 resolve_profile=lambda _profile: scope(parent), limits=limits, resolve_peer=resolve, send_to_worker=send)
+    withheld = await owner.dispatch_ready_work(**args)
+    assert withheld["view"]["attempts"] == []
+    assert withheld["view"]["starts"]["confirmed"] is None
+    assert {item["reason"] for item in withheld["results"]} >= {"start_not_confirmed"}
+    physical.record_subscription_observation({
+        "unit": "agent_slots",
+        "limit": 8,
+        "remainder": 2,
+        "observed_at": time.time(),
+        "source": "host:subscription-reading",
+        "includes_local_commitments": False,
+    })
     first, following = await asyncio.gather(owner.dispatch_ready_work(**args), owner.dispatch_ready_work(**args))
     view = following["view"]
     assert sorted(item["task_id"] for item in view["attempts"]) == ["aggregate", "audit"]
@@ -1372,3 +1579,352 @@ async def test_dispatch_ready_concurrent_clicks_keep_one_real_attempt_per_delega
     await owner.dispatch_ready_work(**args)
     assert len(delivered) == 2
     assert len(_view(owner, plan_sha256=digest)["attempts"]) == 2
+
+
+def test_upstream_version_rechecks_only_accepted_consumers(isolated_workspace: Any) -> None:
+    service = _service(isolated_workspace)
+    covers = tuple(item["id"] for item in CRITERIA)
+    plan = {
+        "schema": "engineering.work-plan.v1",
+        "project": "version-cone",
+        "pm": {
+            "goal": "上游换版后只复核吃到旧版本的成果",
+            "materials": ["冻结输入"],
+            "completion_criteria": [dict(item) for item in CRITERIA],
+        },
+        "tasks": [
+            _task("source", "research", "上游结论", outputs=("source",), question="上游版本是什么？"),
+            _task("child", "verification", "下游核对", outputs=("child",), inputs=("source",), depends=("source",)),
+            _task("busy", "verification", "进行中的下游", outputs=("busy",), inputs=("source",), depends=("source",)),
+            _task("other", "verification", "无关支线", outputs=("other",)),
+            _task(
+                "integrate",
+                "integration",
+                "集成",
+                outputs=("product",),
+                inputs=("child", "busy", "other"),
+                depends=("child", "busy", "other"),
+            ),
+            _task(
+                "accept",
+                "acceptance",
+                "验收",
+                outputs=("verdict",),
+                inputs=("product",),
+                depends=("integrate",),
+                covers=covers,
+            ),
+        ],
+    }
+    digest = _publish(service, plan, key="version-cone")["plan_sha256"]
+    _pass(service, digest, "source", "source-a", SHA_A)
+    _pass(service, digest, "child", "child-a", SHA_A)
+    _pass(service, digest, "other", "other-a", SHA_A)
+    _claim(service, digest, "busy", "busy-live")
+    revised = service.revise_accepted_task(workspace=service.workspace, plan_sha256=digest, task_id="source")
+    assert _status(service, "source") == "ready"
+    assert any(item["id"] == "source" for item in revised["view"]["claimable"])
+    with pytest.raises(ValueError, match="accepted candidate"):
+        service.revise_accepted_task(workspace=service.workspace, plan_sha256=digest, task_id="busy")
+    _pass(service, digest, "source", "source-b", SHA_B)
+    child = next(item for item in _view(service)["tasks"] if item["id"] == "child")
+    assert child["status"] == "recheck"
+    assert child["candidate_sha256"] == SHA_A
+    assert child["attempt_id"] is None
+    assert child["failure"]["recheck"] == {"upstream": "source", "from": SHA_A, "to": SHA_B}
+    assert _status(service, "other") == "accepted"
+    assert _status(service, "busy") == "claimed"
+    assert _status(service, "integrate") == "blocked"
+    assert any(item["id"] == "child" for item in _view(service)["claimable"])
+    source = next(item for item in _view(service)["attempts"] if item["attempt_id"] == "source-b")
+    assert source["transitions"][-1]["rechecked_tasks"] == ["child"]
+    assert next(item for item in _view(service)["attempts"] if item["attempt_id"] == "source-a")["status"] == "accepted"
+    claimed = _claim(service, digest, "child", "child-recheck")
+    assert _status(service, "child") == "claimed"
+    assert claimed["view"]["tasks"]
+
+
+def test_stale_claimed_upstream_cannot_be_accepted_after_version_change(isolated_workspace: Any) -> None:
+    service = _service(isolated_workspace)
+    covers = tuple(item["id"] for item in CRITERIA)
+    plan = {
+        "schema": "engineering.work-plan.v1",
+        "project": "stale-upstream",
+        "pm": {
+            "goal": "旧上游结论不能被当成当前成果接受",
+            "materials": ["冻结输入"],
+            "completion_criteria": [dict(item) for item in CRITERIA],
+        },
+        "tasks": [
+            _task("source", "research", "上游结论", outputs=("source",), question="上游版本是什么？"),
+            _task("child", "verification", "下游核对", outputs=("child",), inputs=("source",), depends=("source",)),
+            _task("other", "verification", "无关支线", outputs=("other",)),
+            _task(
+                "integrate",
+                "integration",
+                "集成",
+                outputs=("product",),
+                inputs=("child", "other"),
+                depends=("child", "other"),
+            ),
+            _task("accept", "acceptance", "验收", outputs=("verdict",), inputs=("product",), depends=("integrate",), covers=covers),
+        ],
+    }
+    digest = _publish(service, plan, key="stale-upstream")["plan_sha256"]
+    _pass(service, digest, "source", "source-a", SHA_A)
+    _claim(service, digest, "child", "child-live")
+    service.revise_accepted_task(workspace=service.workspace, plan_sha256=digest, task_id="source")
+    _pass(service, digest, "source", "source-b", SHA_B)
+    assert _status(service, "child") == "claimed"
+    assert _submit(service, digest, "child-live", SHA_A)["applied"] is True
+    judged = _approve(service, digest, "child-live")
+    assert judged["applied"] is False
+    assert judged["reason"] == "stale_upstream"
+    assert _status(service, "child") == "ready"
+    _pass(service, digest, "other", "other-a", SHA_A)
+    assert _status(service, "other") == "accepted"
+    _pass(service, digest, "child", "child-current", SHA_B)
+    assert _status(service, "child") == "accepted"
+
+
+def test_falsified_research_closes_only_that_question(isolated_workspace: Any) -> None:
+    service = _service(isolated_workspace)
+    digest = _publish(service)["plan_sha256"]
+    _claim(service, digest, "skeleton-ik", "ik-false")
+    _submit(service, digest, "ik-false", SHA_A, "cmd:compare-ik")
+    closed = service.judge_work(
+        workspace=service.workspace,
+        plan_sha256=digest,
+        attempt_id="ik-false",
+        approved=False,
+        research_outcome="falsified",
+    )
+    task = next(item for item in closed["view"]["tasks"] if item["id"] == "skeleton-ik")
+    assert task["status"] == "falsified"
+    assert task["candidate_sha256"] == SHA_A
+    assert task["failure"]["falsified"]["end_condition"]
+    assert all(item["id"] != "skeleton-ik" for item in closed["view"]["questions"][0]["answer"]["open_questions"])
+    joint = next(item for item in closed["view"]["tasks"] if item["id"] == "joint-pose")
+    assert joint["status"] == "blocked"
+    assert "skeleton-ik" in joint["waiting_on"]
+    assert any(item["id"] == "fixed-paint" for item in closed["view"]["claimable"])
+    assert closed["view"]["acceptance"]["status"] != "accepted"
+    assert closed["view"]["plan_outcome"] == "not_accepted"
+    with pytest.raises(ValueError, match="not claimable"):
+        _claim(service, digest, "skeleton-ik", "ik-again")
+    _claim(service, digest, "frozen-skin", "skin-false")
+    _submit(service, digest, "skin-false", SHA_B, "cmd:skin")
+    with pytest.raises(ValueError, match="only a research task"):
+        service.judge_work(
+            workspace=service.workspace,
+            plan_sha256=digest,
+            attempt_id="skin-false",
+            approved=False,
+            research_outcome="falsified",
+        )
+
+
+def test_claim_freezes_upstream_conclusions(isolated_workspace: Any) -> None:
+    import json
+
+    from polaris.cells.roles.runtime.internal.engineering_work_plan import work_instruction
+
+    service = _service(isolated_workspace)
+    digest = _publish(service)["plan_sha256"]
+    _pass(service, digest, "skeleton-ik", "ik-known", SHA_A)
+    _pass(service, digest, "frozen-skin", "skin-known", SHA_B)
+    claimed = _claim(service, digest, "joint-pose", "joint-claim")
+    attempt = next(item for item in claimed["view"]["attempts"] if item["attempt_id"] == "joint-claim")
+    packet = {item["id"]: item for item in attempt["consumed_upstream"]}
+    assert set(packet) == {"skeleton-ik", "frozen-skin"}
+    assert packet["skeleton-ik"]["status"] == "accepted"
+    assert packet["skeleton-ik"]["candidate_sha256"] == SHA_A
+    assert packet["skeleton-ik"]["evidence"] == [{"kind": "command", "ref": "cmd:check"}]
+    assert packet["frozen-skin"]["candidate_sha256"] == SHA_B
+    solo = _claim(service, digest, "fixed-paint", "paint-claim")
+    paint = next(item for item in solo["view"]["attempts"] if item["attempt_id"] == "paint-claim")
+    assert paint["consumed_upstream"] == []
+    instruction = work_instruction(
+        {"project": "spore-creator", "pm": {"goal": "同一只生物"}},
+        {"id": "joint-pose"},
+        {},
+        attempt["consumed_upstream"],
+    )
+    assert "Do not treat a missing, falsified, or recheck upstream as an accepted current result." in instruction
+    assert SHA_A in instruction and "falsified" not in json.loads(instruction.split("\n", 1)[1])["consumed_upstream"][0]
+    missing = work_instruction({"project": "spore-creator", "pm": {"goal": "同一只生物"}}, {"id": "fixed-paint"}, {}, None)
+    assert json.loads(missing.split("\n", 1)[1])["consumed_upstream"] is None
+
+
+def _reverse_fields() -> dict[str, Any]:
+    return {
+        "kind": "reverse",
+        "reference": "frozen-spore-creature-829",
+        "input_domain": "同一只冻结生物的编辑、涂装、试演和重开",
+        "comparison": "与只读参照逐项对照客户动作结果",
+        "tolerance": "exact",
+        "counterexamples": ["保存后重开丢失姿态"],
+    }
+
+
+def test_reverse_plan_must_fix_reference_domain_comparison_tolerance_and_counterexamples() -> None:
+    complete = spore_plan()
+    complete["pm"] = {**complete["pm"], **_reverse_fields()}
+    frozen, _digest = freeze_work_plan(complete)
+    assert frozen["pm"]["comparison"] == "与只读参照逐项对照客户动作结果"
+    assert frozen["pm"]["counterexamples"] == ["保存后重开丢失姿态"]
+
+    incomplete = spore_plan()
+    fields = _reverse_fields()
+    del fields["comparison"]
+    incomplete["pm"] = {**incomplete["pm"], **fields}
+    with pytest.raises(ValueError, match="comparison"):
+        freeze_work_plan(incomplete)
+
+    compiled = compile_customer_goal(
+        project="spore-creator",
+        goal="同一只生物可以编辑、涂装、试演、保存并重新打开",
+        materials=["冻结的生物设计"],
+        completion_criteria=CRITERIA,
+        reverse=_reverse_fields(),
+    )
+    assert compiled["pm"]["kind"] == "reverse"
+    assert compiled["pm"]["reference"] == "frozen-spore-creature-829"
+
+
+def _submitted_acceptance_view(document: dict[str, Any], digest: str) -> dict[str, Any]:
+    from polaris.cells.roles.runtime.internal.engineering_work_plan import project_work
+
+    states = {
+        task["id"]: {"status": "accepted", "attempt_id": task["id"], "candidate_sha256": SHA_A}
+        for task in document["tasks"]
+    }
+    states["accept-product"]["status"] = "submitted"
+    view = project_work(document, states, request_key="reverse-qa")
+    view.update(
+        workspace="/tmp/spore",
+        plan_sha256=digest,
+        attempts=[
+            {"attempt_id": "integrate-creator", "candidate_artifacts": ["product.txt"], "pool_id": "fixture-pool"},
+            {"attempt_id": "accept-product", "candidate_artifacts": ["product.txt"], "pool_id": "fixture-pool"},
+        ],
+    )
+    return view
+
+
+def test_reverse_acceptance_instruction_must_bind_the_five_fields() -> None:
+    from polaris.cells.roles.runtime.internal.engineering_work_plan import work_instruction, work_qa_request
+
+    document = spore_plan()
+    document["pm"] = {**document["pm"], **_reverse_fields()}
+    frozen, digest = freeze_work_plan(document)
+    request = work_qa_request(_submitted_acceptance_view(frozen, digest), "accept-product")
+    instruction = request["instruction"]
+    fields = _reverse_fields()
+    for key in ("reference", "input_domain", "comparison", "tolerance"):
+        assert fields[key] in instruction
+    assert fields["counterexamples"][0] in instruction
+    worker = work_instruction(frozen, {"id": "frozen-skin"}, {}, None)
+    for key in ("reference", "input_domain", "comparison", "tolerance"):
+        assert fields[key] in worker
+    assert fields["counterexamples"][0] in worker
+    forward, forward_digest = freeze_work_plan(spore_plan())
+    forward_request = work_qa_request(_submitted_acceptance_view(forward, forward_digest), "accept-product")
+    assert "counterexamples" not in forward_request["instruction"]
+    assert "reverse" not in work_instruction(forward, {"id": "fixed-paint"}, {}, None)
+
+
+def test_uncited_reverse_verdict_cannot_close_the_current_product() -> None:
+    from polaris.cells.roles.runtime.internal.engineering_work_plan import reverse_product_close_block, work_qa_request
+
+    document = spore_plan()
+    document["pm"] = {**document["pm"], **_reverse_fields()}
+    frozen, digest = freeze_work_plan(document)
+    request = work_qa_request(_submitted_acceptance_view(frozen, digest), "accept-product")
+    fields = _reverse_fields()
+    unbound = dict(request)
+    unbound["instruction"] = "Independently verify the current submitted product against every frozen criterion."
+    assert reverse_product_close_block(unbound, {"approved": True})
+    uncited = reverse_product_close_block(request, {"approved": True, "clause_findings": []})
+    assert uncited
+    assert "comparison" in uncited and "counterexample" in uncited
+    cited = reverse_product_close_block(
+        request,
+        {
+            "approved": True,
+            "reverse_citation": {
+                "comparison": fields["comparison"],
+                "counterexamples": list(fields["counterexamples"]),
+            },
+        },
+    )
+    assert cited is None
+    forward, forward_digest = freeze_work_plan(spore_plan())
+    forward_request = work_qa_request(_submitted_acceptance_view(forward, forward_digest), "accept-product")
+    assert reverse_product_close_block(forward_request, {"approved": True}) is None
+
+
+def test_recorded_zero_agent_remainder_rejects_claim_and_a_fresh_reading_confirms_the_view(isolated_workspace: Any) -> None:
+    import time
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    from polaris.cells.roles.runtime.public import engineering_service
+    from polaris.infrastructure.db.adapters.sqlite_adapter import SqliteAdapter
+    from polaris.kernelone.resource.shared_capacity import SharedCapacityStore
+    from polaris.kernelone.tests.test_shared_capacity import policy
+
+    with TemporaryDirectory(prefix="polaris-test-private-pool-") as temporary:
+        root = Path(temporary)
+        policy(root, limit=6)
+        physical = SharedCapacityStore.provision(root, sqlite_adapter=SqliteAdapter())
+        reading = {
+            "unit": "agent_slots",
+            "limit": 8,
+            "remainder": 0,
+            "observed_at": time.time(),
+            "source": "host:subscription-reading",
+            "includes_local_commitments": False,
+        }
+        physical.record_subscription_observation(reading)
+        admission = engineering_service.EngineeringCapacityAdmission(physical)
+        service = EngineeringRunService(isolated_workspace, capacity_admission=admission)
+        digest = _publish(service)["plan_sha256"]
+        with pytest.raises(ValueError, match="capacity exhausted"):
+            _claim(service, digest, "skeleton-ik", "account-empty", pool="coding", slots=1)
+        assert physical.active_leases() == ()
+        reading["remainder"] = 5
+        reading["observed_at"] = time.time()
+        physical.record_subscription_observation(reading)
+        claimed = _claim(service, digest, "skeleton-ik", "account-open", pool="coding", slots=1)
+        capacity = claimed["view"]["capacity"]
+        assert capacity["subscription_limit"] == 8
+        assert capacity["local_upper_bound"] == 5
+        assert capacity["dispatchable"] == 4
+
+
+def test_publish_goal_keeps_declared_reverse_facts(isolated_workspace: Any) -> None:
+    service = _service(isolated_workspace)
+    facts = _reverse_fields()
+    with pytest.raises(ValueError, match="counterexamples"):
+        service.publish_goal(
+            workspace=service.workspace,
+            request_key="reverse-missing",
+            project="spore-creator",
+            goal="同一只生物可以编辑、涂装、试演、保存并重新打开",
+            materials=["冻结的生物设计", "project_kind: reverse"],
+            completion_criteria=[{"id": "reopen", "statement": "保存后重新打开仍是同一只生物"}],
+        )
+    published = service.publish_goal(
+        workspace=service.workspace,
+        request_key="reverse-kept",
+        project="spore-creator",
+        goal="逆向：从冻结产物还原骨架和涂装。",
+        materials=["冻结的生物设计"],
+        completion_criteria=[{"id": "reopen", "statement": "保存后重新打开仍是同一只生物"}],
+        reverse=facts,
+    )
+    frozen = service.work_plan_view(workspace=service.workspace, plan_sha256=published["plan_sha256"])["pm"]
+    assert frozen["kind"] == "reverse"
+    assert frozen["reference"] == facts["reference"]
+    assert frozen["counterexamples"] == facts["counterexamples"]

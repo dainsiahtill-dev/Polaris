@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { DispatchReferencePreview } from './DispatchReferencePreview';
+import { DispatchReferencePreview, hostPreviewDocument } from './DispatchReferencePreview';
 
 const fingerprint = 'df381c1b23c0d2b4cab6c4f8481128949b3f3f2fdc2eaef10b2922720ff3b04b';
 const fixture = new TextEncoder().encode('<html lang="zh"></html>'.padEnd(730189));
@@ -69,7 +69,7 @@ describe('original dispatch preview', () => {
     const fetchPreview = serve(fixture.buffer);
     render(<DispatchReferencePreview />);
     const frame = await screen.findByTitle<HTMLIFrameElement>('调度总控原版交互预览');
-    expect(screen.getByText('离线模拟')).toBeInTheDocument();
+    expect(screen.getByText('三维总控')).toBeInTheDocument();
     expect(fetchPreview).toHaveBeenCalledWith(
       '/dispatch-reference/preview.html.txt',
       expect.objectContaining({
@@ -100,9 +100,34 @@ describe('original dispatch preview', () => {
     ready(frame.contentWindow!);
     expect(post).toHaveBeenCalledTimes(1);
     expect(post).toHaveBeenCalledWith(
-      { type: 'polaris.dispatch-reference.open', html: new TextDecoder('utf-8').decode(fixture) },
+      {
+        type: 'polaris.dispatch-reference.open',
+        html: hostPreviewDocument(new TextDecoder('utf-8').decode(fixture)),
+      },
       '*',
     );
+  });
+
+  it('opens only a fully bound engineering run from the preview frame', async () => {
+    approveFixture();
+    serve(fixture.buffer);
+    const open = vi.fn();
+    render(<DispatchReferencePreview onOpenAgent={open} />);
+    const frame = await screen.findByTitle<HTMLIFrameElement>('调度总控原版交互预览');
+    const send = (detail: Record<string, string>, origin = window.location.origin, source: Window | null = frame.contentWindow) =>
+      window.dispatchEvent(new MessageEvent('message', {
+        source,
+        origin,
+        data: { type: 'polaris.dispatch-reference.open-agent', detail },
+      }));
+    send({ instanceId: 'inst-1', workspace: '/ws', sessionId: 'run-1', role: 'director' });
+    send({ instanceId: 'inst-1', workspace: '/ws', sessionId: 'run-2', role: 'Director' });
+    send({ instanceId: 'inst-1', workspace: '/ws', sessionId: 'run-3' }, 'null');
+    send({ instanceId: '', workspace: '/ws', sessionId: 'run-4' });
+    send({ instanceId: 'other', workspace: '/other', sessionId: 'run-5' }, window.location.origin, window);
+    expect(open).toHaveBeenNthCalledWith(1, { instance: 'inst-1', workspace: '/ws', runId: 'run-1', role: 'director' });
+    expect(open).toHaveBeenNthCalledWith(2, { instance: 'inst-1', workspace: '/ws', runId: 'run-2' });
+    expect(open).toHaveBeenCalledTimes(2);
   });
 
   it.each([

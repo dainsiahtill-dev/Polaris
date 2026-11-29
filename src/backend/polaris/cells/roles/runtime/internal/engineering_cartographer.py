@@ -299,6 +299,7 @@ def cartographer_pool_from_environment() -> CartographerPool | None:
 
 def current_facts(run: Mapping[str, Any], events: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Host-owned facts the narrative must agree with."""
+    from polaris.cells.roles.runtime.public.engineering_context_manifest import prior_conclusions_from_events
 
     verification = str(run.get("verification") or "not_run")
     revision = run.get("workspace_revision")
@@ -396,6 +397,7 @@ def current_facts(run: Mapping[str, Any], events: Sequence[Mapping[str, Any]]) -
         "read_observed_at": read_observed_at,
         "latest_source_change": latest_source_change,
         "evidence_refs": evidence,
+        "prior_conclusions": prior_conclusions_from_events(events),
     }
 
 
@@ -1328,6 +1330,27 @@ class CartographerRuntime:
                     raise NarrativeRejectedError(
                         "superseded_evidence", f"{ref} has a newer observation at event:{superseded[ref]}"
                     )
+        body = facts.get("physical_request_body")
+        priors = facts.get("prior_conclusions")
+        if result and not decision and isinstance(body, Mapping) and isinstance(priors, list) and priors:
+            from polaris.cells.roles.runtime.public.engineering_context_manifest import locate_physical_request_gaps
+
+            summary = "\n".join(
+                [*(item for item in result.get("completed", []) if isinstance(item, str)), str(result.get("reason") or "")]
+            )
+            stale = next(
+                (
+                    item
+                    for item in locate_physical_request_gaps(body, (), summary=summary, prior_conclusions=priors)
+                    if item["kind"] == "stale_conclusion"
+                ),
+                None,
+            )
+            if stale:
+                raise NarrativeRejectedError(
+                    "stale_conclusion",
+                    f"{stale['source_ref']} is an older candidate conclusion absent from the current physical request",
+                )
         return result
 
     def note_rejection(self, code: str, detail: str = "") -> bool:

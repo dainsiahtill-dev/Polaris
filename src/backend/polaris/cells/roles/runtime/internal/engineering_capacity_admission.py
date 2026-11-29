@@ -21,12 +21,14 @@ from polaris.cells.roles.runtime.internal.engineering_capacity_events import (
 )
 from polaris.kernelone.db import KernelSQLiteAdapterPort
 from polaris.kernelone.resource.shared_capacity import (
+    SUBSCRIPTION_OBSERVATION_FRESH_SECONDS,
     CapacityConflictError,
     CapacityLease,
     CapacityPolicyError,
     CapacityProjection,
     LeaseIdentity,
     SharedCapacityStore,
+    subscription_dispatchable,
 )
 
 Apply = Callable[[], dict[str, Any]]
@@ -34,18 +36,57 @@ Observe = Callable[[], str | None]
 _TERMINAL = {"submitted", "accepted", "rejected", "released"}
 
 
+
+def _account_limit(
+    observation: CapacityProjection, pool_id: str, aliases: tuple[str, ...], source: str | None
+) -> int | None:
+    if not source:
+        return None
+    readings = observation.subscriptions or ((observation.subscription,) if observation.subscription else ())
+    names = {pool_id, *aliases}
+    scoped = [
+        item
+        for item in readings
+        if item.unit == "agent_slots" and item.source == source and item.pool_id in names
+    ]
+    if len(scoped) == 1:
+        return scoped[0].limit
+    if len(observation.pools) == 1 and observation.pools[0].pool_id == pool_id:
+        unscoped = [
+            item
+            for item in readings
+            if item.unit == "agent_slots" and item.source == source and item.pool_id is None
+        ]
+        if len(unscoped) == 1:
+            return unscoped[0].limit
+    return None
+
+
+def _subject_row(subject: object) -> dict[str, Any]:
+    from polaris.kernelone.resource.shared_capacity import CapacitySubject, subject_row
+
+    if not isinstance(subject, CapacitySubject):
+        raise TypeError("host capacity subject is not a model or role hold")
+    return subject_row(subject)
+
+
 class EngineeringCapacityAdmission:
     """Reserve before project commit; settle from its readback under the owner's workspace lock."""
+
+    SUBSCRIPTION_OBSERVATION_FRESH_SECONDS = SUBSCRIPTION_OBSERVATION_FRESH_SECONDS
 
     def __init__(
         self,
         store: SharedCapacityStore | Callable[[], SharedCapacityStore],
         *,
         transport: CapacityTransport | None = None,
+        refresh: Callable[[], None] | None = None,
     ) -> None:
         self._events = CapacityEvents(transport) if transport is not None else None
         self._store = store
+        self._refresh = refresh
         self._initialization = threading.Lock()
+        self._model_uses: set[str] = set()
         self._pending: ContextVar[list[Callable[[], None]] | None] = ContextVar(
             "engineering_capacity_events", default=None
         )
@@ -62,6 +103,10 @@ class EngineeringCapacityAdmission:
         with self._initialization:
             if callable(self._store):
                 self._store = self._store()
+            elif self._refresh is not None:
+                # The opener already followed provider concurrency. Later reads
+                # must do the same without opening a second ledger.
+                self._refresh()
             return self._store
 
     @property
@@ -232,6 +277,30 @@ class EngineeringCapacityAdmission:
             apply, observe, workspace=workspace, plan_sha256=plan_sha256, attempt_id=attempt_id, operation=observation
         )
 
+
+    def release_unrecorded_reservations(self, *, workspace: Path, recorded_attempt_ids: set[str]) -> list[str]:
+        """Release reserved leases whose project row never committed. Does not start a process."""
+        store = self._resources()
+        pending = [
+            lease
+            for lease in store.active_leases()
+            if lease.identity.workspace == workspace
+            and lease.state == "reserved"
+            and lease.identity.attempt_id not in recorded_attempt_ids
+            and lease.identity.attempt_id not in self._model_uses
+            and lease.identity.request_key.startswith("work-plan:")
+        ]
+        released: list[str] = []
+        for lease in pending:
+            store.release_reservation(lease.identity, evidence_ref="host:crash-no-project-row")
+            released.append(lease.identity.attempt_id)
+        if released:
+            self._notify_resources()
+        return released
+
+    def canonical_pool(self, pool_id: str) -> str:
+        return self._resources().canonical_pool(pool_id)
+
     def worker_lease(self, *, workspace: Path, plan_sha256: str, attempt_id: str) -> CapacityLease | None:
         return self._bound(self._resources(), workspace, plan_sha256, attempt_id)
 
@@ -267,6 +336,12 @@ class EngineeringCapacityAdmission:
     def release_worker(self, *, workspace: Path, plan_sha256: str, attempt_id: str, evidence_ref: str) -> CapacityLease:
         return self._worker("release", workspace, plan_sha256, attempt_id, evidence_ref)
 
+    @staticmethod
+    def _confirmed_slots(observation: CapacityProjection, now: float) -> tuple[int | None, int | None, list[dict[str, str]], dict[str, int], dict[str, str], dict[str, str]]:
+        return subscription_dispatchable(
+            observation, now, fresh_seconds=EngineeringCapacityAdmission.SUBSCRIPTION_OBSERVATION_FRESH_SECONDS
+        )
+
     def _aggregate(self, observation: CapacityProjection | None) -> dict[str, Any]:
         result: dict[str, Any] = {
             "scope": "host_shared_pool",
@@ -277,8 +352,11 @@ class EngineeringCapacityAdmission:
             "reserved": None,
             "occupied": None,
             "unknown_holds": None,
+            "local_upper_bound": None,
             "dispatchable": None,
             "pools": [],
+            "subjects": [],
+            "external_holds": None,
         }
         if observation is None:
             return result
@@ -288,26 +366,57 @@ class EngineeringCapacityAdmission:
             result["scope_id"] = observation.realtime.scope_id
             if self._events and self._events.active(observation.realtime):
                 result["observation_mode"] = "runtime.v2"
+        limit, dispatchable, unknown, numbers, reasons, sources = EngineeringCapacityAdmission._confirmed_slots(
+            observation, result["observed_at"]
+        )
+        pool_rows = []
+        for pool in pools:
+            value = numbers.get(pool.pool_id)
+            source = reasons.get(pool.pool_id)
+            if pool.disabled:
+                value = 0
+                source = "该资源池已停用，新增可派数为 0"
+            elif pool.rate_limited:
+                value = 0
+                source = "该资源池限流，新增可派数为 0"
+            elif source is None and type(value) is int:
+                source = sources.get(pool.pool_id)
+            row = {
+                "pool_id": pool.pool_id,
+                "limit": pool.limit,
+                "source": pool.source,
+                "reserved": pool.reserved,
+                "occupied": pool.occupied,
+                "unknown_holds": pool.unknown,
+                "local_upper_bound": pool.available,
+                "dispatchable": value,
+                "aliases": list(pool.aliases),
+                "rate_limited": pool.rate_limited,
+                "disabled": pool.disabled,
+                "external_holds": pool.external_holds,
+                "observed_at": result["observed_at"],
+            }
+            if source:
+                row["dispatchable_source"] = source
+            account_limit = _account_limit(observation, pool.pool_id, pool.aliases, sources.get(pool.pool_id))
+            if type(account_limit) is int:
+                row["subscription_limit"] = account_limit
+            pool_rows.append(row)
+        if pool_rows and all(type(row["dispatchable"]) is int for row in pool_rows):
+            dispatchable = sum(row["dispatchable"] for row in pool_rows)
+            unknown = [item for item in unknown if item.get("field") != "dispatchable"]
         result.update(
-            platform_limit=sum(p.limit for p in pools),
-            reserved=sum(p.reserved for p in pools),
-            occupied=sum(p.occupied for p in pools),
-            unknown_holds=sum(p.unknown for p in pools),
-            dispatchable=sum(p.available for p in pools),
-            unknown=[{"field": "subscription_limit", "source": "宿主资源上限不提供订阅账户余额"}],
-            pools=[
-                {
-                    "pool_id": p.pool_id,
-                    "limit": p.limit,
-                    "source": p.source,
-                    "reserved": p.reserved,
-                    "occupied": p.occupied,
-                    "unknown_holds": p.unknown,
-                    "dispatchable": p.available,
-                    "observed_at": result["observed_at"],
-                }
-                for p in pools
-            ],
+            platform_limit=sum(pool.limit for pool in pools),
+            reserved=sum(pool.reserved for pool in pools),
+            occupied=sum(pool.occupied for pool in pools),
+            unknown_holds=sum(pool.unknown for pool in pools),
+            local_upper_bound=sum(pool.available for pool in pools),
+            subscription_limit=limit,
+            dispatchable=dispatchable,
+            unknown=unknown,
+            pools=pool_rows,
+            subjects=[_subject_row(item) for item in observation.subjects],
+            external_holds=sum(row["external_holds"] for row in pool_rows),
         )
         return result
 
@@ -319,7 +428,7 @@ class EngineeringCapacityAdmission:
             result = self._aggregate(None)
             result["unknown"] = [
                 {"field": field, "source": f"共享宿主配额无法读取（{type(exc).__name__}）"}
-                for field in ("subscription_limit", "platform_limit", "reserved", "occupied", "dispatchable")
+                for field in ("subscription_limit", "platform_limit", "reserved", "occupied", "local_upper_bound", "dispatchable")
             ]
             view["capacity"] = result
             return view
@@ -341,3 +450,72 @@ class EngineeringCapacityAdmission:
             else:
                 item.pop("lease_state", None)
         return view
+
+    def confirmed_dispatchable(self, *, workspace: Path) -> int | None:
+        """Confirmed remaining agent slots, or None when the account reading cannot confirm them."""
+        capacity = self.project({"attempts": []}, workspace=workspace)["capacity"]
+        unknown = capacity.get("unknown") or []
+        if any(item.get("field") == "dispatchable" for item in unknown):
+            return None
+        value = capacity.get("dispatchable")
+        return value if type(value) is int else None
+
+    def confirmed_pool_dispatchable(self, *, workspace: Path, pool_id: str) -> int | None:
+        """Confirmed remaining slots for one physical pool. None means that pool is not confirmed."""
+        canonical = self.canonical_pool(pool_id)
+        capacity = self.project({"attempts": []}, workspace=workspace)["capacity"]
+        for pool in capacity.get("pools") or []:
+            if pool.get("pool_id") == canonical:
+                value = pool.get("dispatchable")
+                return value if type(value) is int else None
+        return None
+
+    def _model_identity(self, workspace: Path, plan_sha256: str, attempt_id: str) -> LeaseIdentity:
+        body = json.dumps(["qa-model", attempt_id], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return LeaseIdentity(
+            workspace,
+            "qa-model:" + attempt_id,
+            self._prefix(plan_sha256) + hashlib.sha256(body).hexdigest(),
+        )
+
+
+    def refuse_subject(self, *, workspace: Path, grant: Any | None = None, role: str | None = None) -> None:
+        """Refuse a new reservation when this model or role is disabled or rate limited."""
+        from polaris.cells.roles.runtime.internal.engineering_start_pairs import subject_refusal
+
+        observation = self._resources().projection(workspace, [])
+        refusal = subject_refusal(grant, tuple(_subject_row(item) for item in observation.subjects), role=role)
+        if refusal is not None:
+            raise refusal
+
+    def reserve_model_use(
+        self, *, workspace: Path, plan_sha256: str, attempt_id: str, pool_id: str
+    ) -> CapacityLease:
+        """Hold one slot for a model review. This is not the director's work attempt."""
+        store = self._resources()
+        snapshot = store.snapshot(pool_id)
+        if snapshot.disabled:
+            from polaris.kernelone.resource.shared_capacity import CapacityDisabledError
+
+            raise CapacityDisabledError(f"shared capacity disabled: {snapshot.pool_id}")
+        if snapshot.rate_limited:
+            from polaris.kernelone.resource.shared_capacity import CapacityRateLimitedError
+
+            raise CapacityRateLimitedError(f"shared capacity rate limited: {snapshot.pool_id}")
+        self.refuse_subject(workspace=workspace, role="qa")
+        if self.confirmed_pool_dispatchable(workspace=workspace, pool_id=pool_id) == 0:
+            raise ValueError("capacity exhausted")
+        identity = self._model_identity(workspace, plan_sha256, attempt_id)
+        lease = store.reserve(pool_id, identity)
+        self._model_uses.add(identity.attempt_id)
+        self._notify_resources()
+        return lease
+
+    def release_model_use(self, *, workspace: Path, plan_sha256: str, attempt_id: str) -> None:
+        store = self._resources()
+        identity = self._model_identity(workspace, plan_sha256, attempt_id)
+        self._model_uses.discard(identity.attempt_id)
+        lease = store.lookup(identity)
+        if lease is not None and lease.state != "released":
+            store.release_reservation(identity, evidence_ref=self._note(lease, "qa-model-finished"))
+            self._notify_resources()

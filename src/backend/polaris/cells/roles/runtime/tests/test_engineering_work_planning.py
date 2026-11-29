@@ -60,14 +60,21 @@ def reply(port: ScriptedProvider, value: object) -> None:
     port.enqueue_json({"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]})
 
 
-def author(owner: EngineeringRunService, *, key: str = "two-roles", goal: str = GOAL, budget: int = 100000):
+def author(
+    owner: EngineeringRunService,
+    *,
+    key: str = "two-roles",
+    goal: str = GOAL,
+    materials: list[str] | None = None,
+    budget: int = 100000,
+):
     return author_work_plan(
         owner,
         workspace=owner.workspace,
         request_key=key,
         project="weekly",
         goal=goal,
-        materials=MATERIALS,
+        materials=MATERIALS if materials is None else materials,
         limits=RunLimits(time.time() + 20, budget, 0),
     )
 
@@ -338,3 +345,105 @@ async def test_native_anthropic_role_contexts_can_publish_all_declared_requireme
     result = await author(owner, goal=goal)
     assert result["planning"]["plan_sha256"] == result["plan_sha256"]
     assert [item["path"] for item in scripted_provider.requests] == ["/v1/messages"] * 2
+
+
+REVERSE_FACTS = {
+    "reference": "frozen-spore-creature-829",
+    "input_domain": "同一只冻结生物的编辑、涂装、试演和重开",
+    "comparison": "与只读参照逐项对照客户动作结果",
+    "tolerance": "exact",
+    "counterexamples": ["保存后重开丢失姿态"],
+}
+
+
+def _reverse_declaration(signal: str) -> tuple[str, list[str]]:
+    if signal == "goal":
+        return "逆向：从冻结产物还原骨架和涂装。", MATERIALS
+    return GOAL, [*MATERIALS, "project_kind: reverse"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signal", ["goal", "material"])
+async def test_declared_reverse_authoring_rejects_three_fields(
+    isolated_workspace: Path,
+    scripted_provider: ScriptedProvider,
+    monkeypatch: pytest.MonkeyPatch,
+    signal: str,
+) -> None:
+    goal, materials = _reverse_declaration(signal)
+    owner = EngineeringRunService(
+        isolated_workspace, client=scripted_provider.client("openai", isolated_workspace, monkeypatch)
+    )
+    reply(scripted_provider, {"goal": goal, "materials": materials, "completion_criteria": CRITERIA})
+    reply(scripted_provider, {"tasks": tasks()})
+    with pytest.raises(PlanAuthoringError, match="counterexamples"):
+        await author(owner, key=f"reverse-thin-{signal}", goal=goal, materials=materials)
+    assert not owner.work_plan_view(workspace=isolated_workspace)["published"]
+    prompt = scripted_provider.requests[0]["body"]["messages"][-1]["content"]
+    for name in REVERSE_FACTS:
+        assert name in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signal", ["goal", "material"])
+async def test_declared_reverse_authoring_freezes_five_facts_unchanged(
+    isolated_workspace: Path,
+    scripted_provider: ScriptedProvider,
+    monkeypatch: pytest.MonkeyPatch,
+    signal: str,
+) -> None:
+    goal, materials = _reverse_declaration(signal)
+    owner = EngineeringRunService(
+        isolated_workspace, client=scripted_provider.client("openai", isolated_workspace, monkeypatch)
+    )
+    reply(
+        scripted_provider,
+        {
+            "kind": "reverse",
+            "goal": goal,
+            "materials": materials,
+            "completion_criteria": CRITERIA,
+            **REVERSE_FACTS,
+        },
+    )
+    reply(scripted_provider, {"tasks": tasks()})
+    published = await author(owner, key=f"reverse-five-{signal}", goal=goal, materials=materials)
+    frozen = published["view"]["pm"]
+    assert frozen["kind"] == "reverse"
+    for name, value in REVERSE_FACTS.items():
+        assert frozen[name] == value
+
+
+@pytest.mark.asyncio
+async def test_forward_authoring_still_rejects_reverse_fields(
+    isolated_workspace: Path,
+    scripted_provider: ScriptedProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner = EngineeringRunService(
+        isolated_workspace, client=scripted_provider.client("openai", isolated_workspace, monkeypatch)
+    )
+    reply(scripted_provider, {**PM, "kind": "reverse", **REVERSE_FACTS})
+    with pytest.raises(PlanAuthoringError, match="goal, materials and completion_criteria"):
+        await author(owner, key="forward-extra")
+    prompt = scripted_provider.requests[0]["body"]["messages"][-1]["content"]
+    assert "counterexamples" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_incidental_reverse_mention_stays_a_forward_plan(
+    isolated_workspace: Path,
+    scripted_provider: ScriptedProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    goal = "客户要导入一份名单、校验错误行、导出结果，并在同一份结果上重新打开。逆向部分先查明皮肤对照。"
+    owner = EngineeringRunService(
+        isolated_workspace, client=scripted_provider.client("openai", isolated_workspace, monkeypatch)
+    )
+    reply(scripted_provider, {"goal": goal, "materials": MATERIALS, "completion_criteria": CRITERIA})
+    reply(scripted_provider, {"tasks": tasks()})
+    published = await author(owner, key="forward-mention", goal=goal)
+    assert published["view"]["pm"].get("kind", "forward") == "forward"
+    assert "counterexamples" not in published["view"]["pm"]
+    prompt = scripted_provider.requests[0]["body"]["messages"][-1]["content"]
+    assert "This goal declares a reverse project" not in prompt

@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Lock, Thread
 from typing import Any
 
 import pytest
@@ -46,20 +46,26 @@ class ScriptedProvider:
     requests: list[dict[str, Any]] = field(default_factory=list)
     responses: deque[tuple[int, str, bytes]] = field(default_factory=deque)
     hang_seconds: float = 4.0
+    response_for: Callable[[dict[str, Any]], tuple[int, str, bytes, float] | None] | None = None
+    _gate: Lock = field(default_factory=Lock)
 
     def enqueue_json(self, payload: dict[str, Any], *, status: int = 200) -> None:
-        self.responses.append((status, "application/json", json.dumps(payload, ensure_ascii=False).encode("utf-8")))
+        encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        with self._gate:
+            self.responses.append((status, "application/json", encoded, 0.0))
 
     def enqueue_hang(self, delay_seconds: float) -> None:
         """Serve no answer until the provider's own timeout fires."""
-        self.responses.append((0, "application/json", b""))
+        with self._gate:
+            self.responses.append((0, "application/json", b"", 0.0))
 
     def enqueue_stream(self, events: list[dict[str, Any] | str]) -> None:
         body = "".join(
             "data: " + (event if isinstance(event, str) else json.dumps(event, ensure_ascii=False)) + "\n\n"
             for event in events
         )
-        self.responses.append((200, "text/event-stream", body.encode("utf-8")))
+        with self._gate:
+            self.responses.append((200, "text/event-stream", body.encode("utf-8"), 0.0))
 
     def client(self, protocol: str, workspace: Path, monkeypatch: pytest.MonkeyPatch) -> ResilientLLMClient:
         # Replace only configuration for this synthetic model port. Without an
@@ -134,19 +140,33 @@ def scripted_provider(monkeypatch: pytest.MonkeyPatch) -> Iterator[ScriptedProvi
     monkeypatch.setenv("NO_PROXY", "*")
     monkeypatch.setenv("no_proxy", "*")
     script = ScriptedProvider()
+    yield from _serve_script(script)
 
+
+def _serve_script(script: ScriptedProvider) -> Iterator[ScriptedProvider]:
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
-            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-            script.requests.append({"path": self.path, "body": json.loads(body.decode("utf-8"))})
-            if script.responses:
-                status, content_type, response = script.responses.popleft()
-            else:
-                status, content_type, response = 500, "application/json", b'{"error":"script exhausted"}'
+            raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            parsed = json.loads(raw.decode("utf-8"))
+            arrived = time.time()
+            with script._gate:
+                record = {"path": self.path, "body": parsed, "arrived_at": arrived, "responded_at": None}
+                script.requests.append(record)
+                routed = script.response_for(parsed) if script.response_for is not None else None
+                if routed is None:
+                    item = script.responses.popleft() if script.responses else (500, "application/json", b'{"error":"script exhausted"}')
+                else:
+                    item = routed
+            status, content_type, response, *rest = item
+            delay = float(rest[0]) if rest else 0.0
             if status == 0:
                 # No answer at all: the provider's own timeout has to fire.
                 time.sleep(script.hang_seconds)
+                record["responded_at"] = time.time()
                 return
+            if delay > 0:
+                time.sleep(delay)
+            record["responded_at"] = time.time()
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(response)))

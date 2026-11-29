@@ -221,5 +221,6 @@ def stale_file_observation(payload: Mapping[str, Any]) -> bool:
     card = card_from_observation(payload.get("content", ""))
     return card is not None and (
         card.get("stale") is True
+        or card.get("historical_report") is True
         or (bool(card.get("recovered_from")) and card.get("current_sha256") != card.get("sha256"))
     )

@@ -870,3 +870,29 @@ async def test_current_route_requires_auth_and_exact_workspace_without_effects(
     with sqlite3.connect(service.store.database_path) as connection:
         assert list(connection.iterdump()) == before
     assert not foreign.exists()
+
+
+async def test_http_create_uses_host_persistence_check_not_the_request(
+    isolated_workspace: Path,
+    scripted_provider: ScriptedProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    command = "python3 -B persist.py"
+    settings = _settings(isolated_workspace)
+    settings.server.engineering_persistence_check = command
+    app = _app(settings, scripted_provider, monkeypatch)
+    _reply(scripted_provider)
+    body = {
+        "instruction": "1: 编辑、保存并重新打开后仍看到同一状态",
+        "workspace": str(isolated_workspace),
+        "required_checks": [command],
+    }
+    async with _client(app) as client:
+        rejected = await client.post("/v2/engineering/runs", json={**body, "persistence_check": command})
+        assert rejected.status_code == 422
+        created = await client.post("/v2/engineering/runs", json=body)
+        assert created.status_code == 200, created.text
+        session_id = created.json()["session_id"]
+        row = app.state.engineering_run_service.store.load_run(session_id, workspace=isolated_workspace)
+        assert row["scope"]["host_persistence_check"] == command
+        await client.post(f"/v2/engineering/runs/{session_id}/cancel")

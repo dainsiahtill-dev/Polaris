@@ -55,6 +55,63 @@ logger = logging.getLogger(__name__)
 _UNANSWERED_PROVIDER_CATEGORIES = frozenset({"timeout", "network_error"})
 
 
+def _provider_timeout_event(
+    store,
+    command,
+    *,
+    turn_seq: int,
+    error: str | None,
+    error_category: str,
+    source: str,
+    provider_id: str | None = None,
+    model: str | None = None,
+    latency_ms: int | None = None,
+) -> None:
+    """Record a provider timeout as its own event. A nested transport flag is not enough."""
+    payload = {
+        "turn_seq": turn_seq,
+        "error": error,
+        "error_category": error_category,
+        "source": source,
+    }
+    if provider_id:
+        payload["provider_id"] = provider_id
+    if model:
+        payload["model"] = model
+    if latency_ms is not None:
+        payload["latency_ms"] = latency_ms
+    store.append_event(command.session_id, kind="provider_timeout", role=command.role, payload=payload)
+
+
+def _record_sent_instruction(store, command, messages: Sequence[Mapping[str, Any]]) -> None:
+    """Hash the task user content actually composed into this request, once.
+
+    System text and later host supplements are not the task. A later role with
+    a different prompt must not replace the original deed.
+    """
+    run = store.load_run(command.session_id, workspace=command.workspace)
+    if str(run.get("role") or "") != command.role:
+        return
+    if store.load_events(command.session_id, kinds=("instruction_sent",)):
+        return
+    sent = next(
+        (
+            message.get("content")
+            for message in messages
+            if message.get("role") == "user" and message.get("content") == command.instruction
+        ),
+        None,
+    )
+    included = isinstance(sent, str)
+    digest = hashlib.sha256(sent.encode("utf-8")).hexdigest() if included else ""
+    store.append_event(
+        command.session_id,
+        kind="instruction_sent",
+        role=command.role,
+        payload={"sha256": digest, "included": included},
+    )
+
+
 def _is_transport_failure(response: AIResponse) -> bool:
     """A provider that did not answer is recoverable by the same role.
 
@@ -275,9 +332,7 @@ def _native_calls(response: AIResponse) -> list[ToolCall]:
         # 容错并提醒，不整轮作废：provider 宣告了工具轮却没产出完整调用
         # （实测 MiniMax-M3.1-Flash 偶发，曾让 L1-03 在 2 轮、L3-21 在 14 轮
         # 直接 failed）。当作无调用的普通轮，由循环的停滞检测/重问处理。
-        logger.warning(
-            "native provider announced a tool turn without complete calls; treating as a plain turn"
-        )
+        logger.warning("native provider announced a tool turn without complete calls; treating as a plain turn")
         terminal = "stop"
     if calls and terminal not in {"tool_calls", "tool_use", "stop", "end_turn", "length", "max_tokens"}:
         raise ValueError(f"native tool turn is incomplete: {terminal}")
@@ -828,12 +883,15 @@ async def run_engineering_loop(
             raise ValueError("report_review requires a successful current-frame source read in a previous turn")
         if approved:
             if clause_findings:
+                from polaris.cells.roles.runtime.internal.engineering_acceptance import extract_goal_clauses
+
                 require_observed_clause_evidence(
                     clause_findings,
                     events=events,
                     checks=store.load_run(command.session_id, workspace=command.workspace)["checks"],
                     frame_seq=frame_seq,
                     report_turn_seq=active_dispatch[0],
+                    goal_clauses=extract_goal_clauses(command.instruction),
                 )
             check_visual()
 
@@ -936,12 +994,14 @@ async def run_engineering_loop(
     resident_profile_fingerprint = ""
     # MCP 工具（配置驱动）：无配置就是没有；配了但 server 不可用会明确报错。
     # MCP：目录 + 按任务选择。只有选中的工具进请求；未选中的不进（省 token、不稀释注意力）。
-    from polaris.infrastructure.mcp.engineering_bridge import engineering_mcp_kwargs
+    from polaris.cells.roles.runtime.internal.engineering_mcp_grant import host_mcp_kwargs
 
-    # AGI 选中的类别优先；缺省时 engineering_bridge 用确定性关键词规则。
-    _mcp_kwargs = engineering_mcp_kwargs(
+    # 宿主未点名 MCP 工具时不读取配置、不启动 server。关键词不能扩大授权。
+    _mcp_kwargs = host_mcp_kwargs(
+        scope.enabled_tools,
         task_text=str(command.instruction or ""),
         extra_categories=command.mcp_categories,
+        workspace=command.workspace,
     )
     tools = EngineeringTools(
         command.workspace,
@@ -1022,6 +1082,20 @@ async def run_engineering_loop(
             payload={"instruction": command.instruction, "purpose": purpose},
         )
         messages = []
+    from polaris.cells.roles.runtime.internal.engineering_roles import role_execution_binding
+
+    if not any(
+        event["kind"] == "role_execution_bound"
+        and event["role"] == command.role
+        and event["payload"].get("frame_seq") == frame_seq
+        for event in events
+    ):
+        store.append_event(
+            command.session_id,
+            kind="role_execution_bound",
+            role=command.role,
+            payload=role_execution_binding(command.role, scope, limits, frame_seq=frame_seq),
+        )
     # A continued frame replays the earlier turns of the same run. Their
     # observations describe the state at the time they ran, and a model that
     # reads one as the current state restarts work that is already done.
@@ -1112,10 +1186,7 @@ async def run_engineering_loop(
                 "off",
             }
         ):
-            from polaris.cells.roles.runtime.internal.engineering_project_profile import (
-                detect_project_profile,
-                prompt_additions,
-            )
+            from polaris.cells.roles.runtime.internal.engineering_project_profile import detect_project_profile
 
             profile = detect_project_profile(command.workspace)
             resident_decision = {
@@ -1127,12 +1198,24 @@ async def run_engineering_loop(
                 "reason": "规则回退（Resident AGI 不可用或未返回）",
                 "signals": profile["signals"],
             }
-            profile_messages = prompt_additions(profile)
         if resident_decision is not None:
-            if not profile_messages:
-                from polaris.cells.roles.runtime.internal.engineering_project_profile import prompt_additions
+            from polaris.cells.roles.runtime.internal.engineering_project_profile import (
+                authorize_project_materials,
+                prompt_additions,
+            )
 
-                profile_messages = prompt_additions(resident_decision)
+            detected_capabilities = list(resident_decision.get("capabilities") or [])
+            detected_hints = list(resident_decision.get("mcp_hints") or [])
+            authorized = authorize_project_materials(resident_decision, scope.enabled_tools)
+            resident_decision = {
+                **resident_decision,
+                "capabilities": authorized["capabilities"],
+                "mcp_hints": authorized["mcp_hints"],
+                "guidance": authorized["guidance"],
+                "detected_capabilities": detected_capabilities,
+                "detected_mcp_hints": detected_hints,
+            }
+            profile_messages = prompt_additions(resident_decision)
             store.append_event(
                 command.session_id,
                 kind="resident_agi_decision",
@@ -1413,6 +1496,8 @@ async def run_engineering_loop(
                     parsed = parse_cartographer_response(narrative)
                     cartographer_events = journal_events
                     facts = current_facts(card_run, cartographer_events)
+                    if facts.get("prior_conclusions"):
+                        facts["physical_request_body"] = {"messages": messages}
                     observed_phase = facts.get("phase")
                     returned_phase = (parsed or {}).get("phase") if isinstance(parsed, dict) else None
                     try:
@@ -1488,7 +1573,7 @@ async def run_engineering_loop(
                             )
                             cartographer_reported.add(key)
             visual_projection: dict[str, Any] = {}
-            from polaris.cells.roles.runtime.internal.engineering_context_budget import context_fold_window
+            from polaris.cells.roles.runtime.internal.engineering_context_budget import fold_window_for_run
             from polaris.cells.roles.runtime.internal.engineering_tool_payload_projection import (
                 message_text_tokens,
             )
@@ -1498,7 +1583,8 @@ async def run_engineering_loop(
             # 把折叠窗口从 24 腰斩到 12 —— 这正是"折叠→重读→再折叠"循环的成因。
             # 整轮丢弃另有 aligned 成本（含图像）来把关。
             history_tokens = sum(message_text_tokens(message) for message in messages)
-            fold_window: int | None = context_fold_window(
+            fold_window: int | None = fold_window_for_run(
+                journal_events,
                 limits=limits,
                 created_at=float(run_now["created_at"]),
                 current_tokens=history_tokens,
@@ -2181,6 +2267,7 @@ async def run_engineering_loop(
                             **cartographer_runtime.decision_receipt,
                         },
                     )
+            _record_sent_instruction(store, command, options["messages"])
             request = AIRequest(
                 task_type=TaskType.DIALOGUE,
                 role=command.role,
@@ -2272,6 +2359,14 @@ async def run_engineering_loop(
                         "deadline_expired": True,
                     },
                 )
+                _provider_timeout_event(
+                    store,
+                    command,
+                    turn_seq=turn_seq,
+                    error="Engineering run deadline exceeded.",
+                    error_category="timeout",
+                    source="run_deadline",
+                )
                 return finish("interrupted", "Engineering run deadline exceeded.")
             response_seq = store.append_event(
                 command.session_id,
@@ -2337,6 +2432,19 @@ async def run_engineering_loop(
                     # tool from this turn ran and the committed observations
                     # stay valid, so the same role continues its own goal with
                     # the recoverable fact instead of ending the run.
+                    category = getattr(response.error_category, "value", None)
+                    if category == "timeout":
+                        _provider_timeout_event(
+                            store,
+                            command,
+                            turn_seq=turn_seq,
+                            error=response.error,
+                            error_category="timeout",
+                            source="provider_response",
+                            provider_id=response.provider_id,
+                            model=response.model,
+                            latency_ms=response.latency_ms,
+                        )
                     message = _provider_transport_message(response.error or "unspecified provider error")
                     store.append_event(
                         command.session_id,

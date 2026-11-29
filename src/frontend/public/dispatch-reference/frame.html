@@ -20,6 +20,23 @@
         document.querySelector('iframe').srcdoc = event.data.html;
       }
       window.addEventListener('message', receive);
+      const content = document.querySelector('iframe');
+      window.addEventListener('message', function (event) {
+        if (!content || event.source !== content.contentWindow) return;
+        const data = event.data;
+        const detail = data && data.detail;
+        if (!data || data.type !== 'polaris.dispatch-reference.open-agent' || !detail) return;
+        if (typeof detail.instanceId !== 'string' || typeof detail.workspace !== 'string' || typeof detail.sessionId !== 'string') return;
+        window.parent.postMessage({
+          type: 'polaris.dispatch-reference.open-agent',
+          detail: {
+            instanceId: detail.instanceId,
+            workspace: detail.workspace,
+            sessionId: detail.sessionId,
+            role: typeof detail.role === 'string' ? detail.role : '',
+          },
+        }, window.location.origin);
+      });
       window.parent.postMessage('polaris.dispatch-reference.ready', window.location.origin);
     }
   </script>

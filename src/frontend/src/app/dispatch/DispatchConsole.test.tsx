@@ -123,6 +123,65 @@ describe('parseWorkPlanView', () => {
     expect(view.acceptanceOwner).toBe('qa');
     expect(view.productOutcome).toBe('not_accepted');
     expect(view.earlierDelivery).toContain('骨骼与 IK');
+    expect(view.reverse).toBeNull();
+    expect(view.starts).toBeNull();
+  });
+  it('reads an optional start projection without requiring the field', () => {
+    const view = parseWorkPlanView({
+      ...published,
+      starts: {
+        confirmed: 1,
+        local_upper_bound: 3,
+        pairs: [{ task_id: 'skeleton-ik', worker_instance: 'w1', pool_id: 'pool-a' }],
+        unmatched: [{ task_id: 'integrate-creator', reason: '还在等依赖' }],
+        idle_workers: 2,
+        unknown: [],
+        budget: '任务没有数值预算字段，配对不按预算裁剪',
+      },
+    });
+    expect(view.starts).toEqual({
+      confirmed: 1,
+      localUpperBound: 3,
+      pairs: [{ taskId: 'skeleton-ik', workerInstance: 'w1', poolId: 'pool-a' }],
+      unmatched: [{ taskId: 'integrate-creator', reason: '还在等依赖' }],
+      idleWorkers: 2,
+      unknown: [],
+      budget: '任务没有数值预算字段，配对不按预算裁剪',
+    });
+  });
+  it('reads the frozen reverse binding and rejects a partial one', () => {
+    const view = parseWorkPlanView({
+      ...published,
+      pm: {
+        ...published.pm,
+        kind: 'reverse',
+        reference: 'frozen-spore-creature-829',
+        input_domain: '同一只冻结生物',
+        comparison: '与只读参照逐项对照',
+        tolerance: 'exact',
+        counterexamples: ['保存后重开丢失姿态'],
+      },
+    });
+    expect(view.reverse).toEqual({
+      reference: 'frozen-spore-creature-829',
+      inputDomain: '同一只冻结生物',
+      comparison: '与只读参照逐项对照',
+      tolerance: 'exact',
+      counterexamples: ['保存后重开丢失姿态'],
+    });
+    expect(() =>
+      parseWorkPlanView({
+        ...published,
+        pm: {
+          ...published.pm,
+          kind: 'reverse',
+          reference: 'frozen-spore-creature-829',
+          input_domain: '同一只冻结生物',
+          tolerance: 'exact',
+          counterexamples: ['保存后重开丢失姿态'],
+        },
+      }),
+    ).toThrow(/比较方法/);
   });
 });
 
@@ -148,10 +207,60 @@ describe('DispatchConsole', () => {
     vi.mocked(getWorkPlan).mockResolvedValue({ ok: true, data: published });
     render(<DispatchConsole workspace="/workspace/scoped" onOpenEngineering={vi.fn()} />);
     expect(await screen.findByText('skeleton-ik · 骨骼与 IK 结论')).toBeInTheDocument();
-    expect(screen.getByText(/integrate-creator · blocked · 等待 joint-pose/)).toBeInTheDocument();
+    expect(screen.getByText(/integrate-creator · 等依赖 · 等待 joint-pose/)).toBeInTheDocument();
     expect(screen.getByText(/负责人 qa/)).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '等待领取' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '执行中' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '等待审核' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '已闭合' })).toBeInTheDocument();
     expect(screen.getByText('还可同时领取：骨骼与 IK 结论')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '提交' })).not.toBeInTheDocument();
+  });
+
+  it('names the close-block reason on a rejected acceptance task in the waiting list', async () => {
+    vi.mocked(getWorkPlan).mockResolvedValue({
+      ok: true,
+      data: {
+        ...published,
+        waiting: [
+          ...published.waiting,
+          {
+            id: 'accept-product',
+            status: 'rejected',
+            waiting_on: ['merge'],
+            holder: null,
+            attempt_id: null,
+            candidate_sha256: null,
+            failure: { reason: 'version_mismatch' },
+          },
+        ],
+      },
+    });
+    render(<DispatchConsole workspace="/workspace/scoped" onOpenEngineering={vi.fn()} />);
+    expect(
+      await screen.findByText(/accept-product · 已退回 · 旧候选不能关闭产品 · 等待 merge/),
+    ).toBeInTheDocument();
+  });
+
+  it('does not list a device wait as work that can start today', async () => {
+    vi.mocked(getWorkPlan).mockResolvedValue({
+      ok: true,
+      data: {
+        ...published,
+        starts: {
+          confirmed: 0,
+          local_upper_bound: 3,
+          pairs: [],
+          unmatched: [{ task_id: 'skeleton-ik', reason: '等待取样设备' }],
+          idle_workers: 3,
+          unknown: [],
+          budget: '任务没有数值预算字段，配对不按预算裁剪',
+        },
+      },
+    });
+    render(<DispatchConsole workspace="/workspace/scoped" onOpenEngineering={vi.fn()} />);
+    expect(await screen.findByText(/skeleton-ik · 骨骼与 IK 结论 · 等待取样设备/)).toBeInTheDocument();
+    expect(screen.getByText('没有可领取的任务。')).toBeInTheDocument();
   });
 
   it('asks for a plan version instead of merging several plans', async () => {
@@ -269,5 +378,108 @@ describe('DispatchConsole', () => {
       runId: 'run-7',
     });
     expect(screen.getByRole('button', { name: '打开 unbound-worker 的工程工作台' })).toBeDisabled();
+  });
+
+  it('lists each provider pool and hides a stale remainder', async () => {
+    vi.mocked(getWorkPlan).mockResolvedValue({
+      ok: true,
+      data: {
+        ...published,
+        capacity: {
+          scope: 'host_shared_pool',
+          observation_mode: 'snapshot',
+          subscription_limit: null,
+          platform_limit: 4,
+          reserved: 1,
+          occupied: 1,
+          dispatchable: 2,
+          unknown: [{ field: 'subscription_limit', source: '宿主资源上限不提供订阅账户余额' }],
+          pools: [
+            {
+              pool_id: 'minimax',
+              limit: 4,
+              occupied: 1,
+              reserved: 1,
+              local_upper_bound: 2,
+              dispatchable: null,
+              source: 'host:llm-config',
+            },
+          ],
+        },
+      },
+    });
+    render(<DispatchConsole workspace="/workspace/scoped" onOpenEngineering={vi.fn()} />);
+    const line = await screen.findByText(/配置并发 4/);
+    expect(line).toHaveTextContent('minimax');
+    expect(line).toHaveTextContent('已占用 1');
+    expect(line).toHaveTextContent('本地上界 2');
+    expect(line).toHaveTextContent('可派 未知');
+    expect(line).toHaveTextContent('尚无当前可用的实时观测');
+    expect(screen.getByText(/宿主资源上限不提供订阅账户余额/)).toBeInTheDocument();
+  });
+
+  it('marks a rate-limited pool without turning its upper bound into dispatchable slots', async () => {
+    vi.mocked(getWorkPlan).mockResolvedValue({
+      ok: true,
+      data: {
+        ...published,
+        capacity: {
+          scope: 'host_shared_pool',
+          observation_mode: 'snapshot',
+          observed_at: 1700000000,
+          subscription_limit: null,
+          platform_limit: 3,
+          reserved: 1,
+          occupied: 0,
+          local_upper_bound: 1,
+          dispatchable: null,
+          unknown: [{ field: 'dispatchable', source: '账户余量未披露，不能确认可派数' }],
+          pools: [
+            {
+              pool_id: 'throttled',
+              limit: 2,
+              occupied: 0,
+              reserved: 0,
+              local_upper_bound: 2,
+              dispatchable: 0,
+              dispatchable_source: '该资源池限流，新增可派数为 0',
+              rate_limited: true,
+              source: 'host:throttled',
+            },
+          ],
+        },
+      },
+    });
+    render(<DispatchConsole workspace="/workspace/scoped" onOpenEngineering={vi.fn()} />);
+    const line = (await screen.findAllByText(/throttled/)).find((node) => node.textContent?.includes('限流'));
+    expect(line).toHaveTextContent('限流');
+    expect(line).toHaveTextContent('本地上界 2');
+    expect(line).toHaveTextContent('可派 未知');
+    expect(line).toHaveTextContent('尚无当前可用的实时观测');
+    expect(screen.getByText(/最近观测 2023-11-14T22:13:20.000Z/)).toBeInTheDocument();
+  });
+
+  it('shows the local start bound and does not keep a confirmed start without live observation', async () => {
+    vi.mocked(getWorkPlan).mockResolvedValue({
+      ok: true,
+      data: {
+        ...published,
+        starts: {
+          confirmed: 1,
+          local_upper_bound: 3,
+          pairs: [],
+          unmatched: [],
+          idle_workers: 1,
+          unknown: [],
+          budget: '任务没有数值预算字段，配对不按预算裁剪',
+        },
+      },
+    });
+    render(<DispatchConsole workspace="/workspace/scoped" onOpenEngineering={vi.fn()} />);
+    const confirmed = (await screen.findAllByText(/确认开工/)).find((node) => node.tagName === 'LI');
+    expect(confirmed).toHaveTextContent('未知');
+    expect(confirmed).toHaveTextContent('尚无当前可用的实时观测，不能确认可开工数');
+    expect(screen.getByText(/本地开工上界/)).toHaveTextContent('3');
+    expect(screen.getByText(/配对不按预算裁剪/)).toBeInTheDocument();
   });
 });

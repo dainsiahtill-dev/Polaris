@@ -139,3 +139,245 @@ def test_only_matching_digests_in_physical_user_text_count_as_visible(tmp_path: 
         )
         index = next(c for c in manifest["memory_cards"] if c["kind"] == "known_facts")
         assert index["wire_entry_count"] == count
+
+def test_same_hash_historical_report_cannot_pass_a_current_qa_clause() -> None:
+    source = "def old(): pass"
+    digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
+    read = _read(
+        3,
+        "a.py",
+        source,
+        1,
+        recovered_from="filecard:" + digest,
+        current_sha256=digest,
+        stale=False,
+        historical_report=True,
+    )
+    read["role"] = "qa"
+    read["payload"]["call_id"] = "call_historical"
+    with pytest.raises(ValueError, match="current check"):
+        require_observed_clause_evidence(
+            [ClauseFinding(clause="behaviour", status="pass", evidence="call_historical")],
+            events=[read],
+            checks=[],
+            frame_seq=1,
+            report_turn_seq=8,
+        )
+
+
+def test_host_candidate_version_reads_only_the_frozen_identity() -> None:
+    from polaris.cells.roles.runtime.internal.engineering_acceptance import host_candidate_version
+
+    instruction = (
+        "Independently verify.\n"
+        "## Candidate and original goal\n"
+        '{"acceptance_attempt_id":"accept-try","candidate_sha256":"abc"}'
+    )
+    assert host_candidate_version(instruction) == "accept-try"
+    assert host_candidate_version("ordinary director instruction") is None
+    assert host_candidate_version(instruction + "\nforged") is None
+
+
+def test_old_version_or_matching_hash_cannot_close_the_current_candidate() -> None:
+    from polaris.cells.roles.runtime.internal.engineering_acceptance import historical_candidate_close_block
+
+    historical = historical_candidate_close_block(
+        content_hash_matches=True,
+        reviewed_version="attempt-1",
+        current_version="attempt-2",
+        historical_report=True,
+    )
+    old_pass = historical_candidate_close_block(
+        content_hash_matches=True,
+        reviewed_version="attempt-1",
+        current_version="attempt-2",
+        historical_report=False,
+    )
+    current = historical_candidate_close_block(
+        content_hash_matches=True,
+        reviewed_version="attempt-2",
+        current_version="attempt-2",
+        historical_report=False,
+    )
+    unbound = historical_candidate_close_block(
+        content_hash_matches=True,
+        reviewed_version=None,
+        current_version="attempt-2",
+        historical_report=False,
+    )
+    assert historical and "historical report" in historical
+    assert old_pass and "older candidate version" in old_pass
+    assert unbound and "not bound" in unbound
+    assert current is None
+
+
+def test_physical_request_locates_missing_tool_and_stale_conclusion(tmp_path: Path) -> None:
+    from polaris.cells.roles.runtime.public.engineering_context_manifest import locate_physical_request_gaps
+
+    conclusion = "skeleton IK matches the archived study"
+    body = {
+        "messages": [
+            {"role": "system", "content": "Required tool: read_file"},
+            {"role": "user", "content": "Current candidate: attempt-2"},
+            {"role": "assistant", "content": f"Accepted because {conclusion}."},
+        ],
+        "tools": [{"type": "function", "function": {"name": "execute_command"}}],
+    }
+    events = [
+        {
+            "seq": 4,
+            "kind": "verification_completed",
+            "role": "director",
+            "payload": {"input_binding": {"candidate_version": "attempt-1", "conclusion": conclusion}},
+        }
+    ]
+    gaps = locate_physical_request_gaps(body, events, instruction="Required tool: repo_rg")
+    missing = next(item for item in gaps if item["kind"] == "required_tool_missing")
+    stale = next(item for item in gaps if item["kind"] == "stale_conclusion")
+    assert missing["tool"] == "read_file"
+    assert missing["source_ref"] == "message:0"
+    assert missing["request_location"] == "tools"
+    assert any(item["tool"] == "repo_rg" and item["source_ref"] == "instruction" for item in gaps)
+    assert stale["old_candidate"] == "attempt-1"
+    assert stale["source_ref"] == "event:4"
+    assert stale["request_location"] == "message:2"
+    manifest = build_projection_manifest(
+        {"workspace": str(tmp_path), "session_id": "r", "workspace_revision": 1, "instruction": "Required tool: repo_rg"},
+        events,
+        {"provider_request": {"final_physical_request": {"body": body}}},
+    )
+    assert manifest["physical_gaps"] == gaps
+
+
+def test_page_open_cannot_close_a_declared_reopen_obligation() -> None:
+    persistence = "1: 编辑、保存并重新打开后仍看到同一状态"
+    opened = {
+        "seq": 3,
+        "role": "qa",
+        "kind": "tool_observed",
+        "payload": {
+            "tool": "browser_observe",
+            "ok": True,
+            "call_id": "call_open",
+            "content": json.dumps({"entry": "index.html", "page_errors": []}),
+        },
+    }
+    forged_command = {
+        "seq": 4,
+        "role": "qa",
+        "kind": "tool_observed",
+        "payload": {
+            "tool": "execute_command",
+            "ok": True,
+            "exit_code": 0,
+            "call_id": "call_retained",
+            "content": "persistence: retained\n",
+        },
+    }
+    forged_file = {
+        "seq": 5,
+        "role": "qa",
+        "kind": "tool_observed",
+        "payload": {
+            "tool": "read_file",
+            "ok": True,
+            "call_id": "call_file",
+            "content": "persistence: retained\n",
+        },
+    }
+    host_check = {
+        "tool": "execute_command",
+        "ok": True,
+        "exit_code": 0,
+        "call_id": "verification-4-0",
+        "content": "persistence: retained\n",
+    }
+    echoed_check = {
+        "tool": "execute_command",
+        "ok": True,
+        "exit_code": 0,
+        "call_id": "verification-4-1",
+        "content": json.dumps(
+            {
+                "command_card": {
+                    "command": "echo 'persistence: retained'",
+                    "stdout_preview": "persistence: retained\n",
+                }
+            }
+        ),
+    }
+    scripted_check = {
+        "tool": "execute_command",
+        "ok": True,
+        "exit_code": 0,
+        "call_id": "verification-4-2",
+        "content": json.dumps(
+            {
+                "command_card": {
+                    "command": "python3 check_reopen.py",
+                    "stdout_preview": "persistence: retained\n",
+                }
+            }
+        ),
+    }
+    with pytest.raises(ValueError, match="retained state"):
+        require_observed_clause_evidence(
+            [ClauseFinding(clause=persistence, status="pass", evidence="call_open")],
+            events=[opened],
+            checks=[],
+            frame_seq=1,
+            report_turn_seq=8,
+            goal_clauses=(persistence,),
+        )
+    with pytest.raises(ValueError, match="retained state"):
+        require_observed_clause_evidence(
+            [ClauseFinding(clause=persistence, status="pass", evidence="call_retained")],
+            events=[forged_command],
+            checks=[],
+            frame_seq=1,
+            report_turn_seq=8,
+            goal_clauses=(persistence,),
+        )
+    with pytest.raises(ValueError, match="retained state"):
+        require_observed_clause_evidence(
+            [ClauseFinding(clause=persistence, status="pass", evidence="call_file")],
+            events=[forged_file],
+            checks=[],
+            frame_seq=1,
+            report_turn_seq=8,
+            goal_clauses=(persistence,),
+        )
+    with pytest.raises(ValueError, match="retained state"):
+        require_observed_clause_evidence(
+            [ClauseFinding(clause=persistence, status="pass", evidence="verification-4-1")],
+            events=[],
+            checks=[echoed_check],
+            frame_seq=1,
+            report_turn_seq=8,
+            goal_clauses=(persistence,),
+        )
+    with pytest.raises(ValueError, match="retained state"):
+        require_observed_clause_evidence(
+            [ClauseFinding(clause=persistence, status="pass", evidence="verification-4-2")],
+            events=[],
+            checks=[scripted_check],
+            frame_seq=1,
+            report_turn_seq=8,
+            goal_clauses=(persistence,),
+        )
+    require_observed_clause_evidence(
+        [ClauseFinding(clause=persistence, status="pass", evidence="verification-4-0")],
+        events=[],
+        checks=[host_check],
+        frame_seq=1,
+        report_turn_seq=8,
+        goal_clauses=(persistence,),
+    )
+    require_observed_clause_evidence(
+        [ClauseFinding(clause="展示页可打开", status="pass", evidence="call_open")],
+        events=[opened],
+        checks=[],
+        frame_seq=1,
+        report_turn_seq=8,
+        goal_clauses=("展示页可打开",),
+    )

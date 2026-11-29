@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+
+from polaris.kernelone.fs.guarded_directory import guarded_create_directory
 from typing import Any, Literal, cast
 
 from polaris.cells.roles.runtime.internal.engineering_session import (
@@ -29,6 +32,7 @@ _WORK_KINDS = frozenset({"research", "implementation", "verification"})
 _DEED_KINDS = frozenset({"command", "artifact", "observation"})
 _PLAN_KEYS = frozenset({"schema", "project", "pm", "tasks"})
 _PM_KEYS = frozenset({"goal", "materials", "completion_criteria"})
+_PM_REVERSE_KEYS = frozenset({"reference", "input_domain", "comparison", "tolerance", "counterexamples"})
 _CRITERION_KEYS = frozenset({"id", "statement"})
 _TASK_KEYS = frozenset(
     {
@@ -285,7 +289,11 @@ def project_work(
     tasks = document["tasks"]
     by_id = {task["id"]: task for task in tasks}
     deps = {task["id"]: list(task["depends_on"]) for task in tasks}
-    claimable = [_public_task(by_id[task_id]) for task_id, state in states.items() if state["status"] == "ready"]
+    claimable = [
+        _public_task(by_id[task_id])
+        for task_id, state in states.items()
+        if state["status"] in {"ready", "recheck"}
+    ]
     claimable.sort(key=lambda item: item["id"])
     waiting = []
     task_rows = []
@@ -302,7 +310,7 @@ def project_work(
             "failure": state.get("failure"),
         }
         task_rows.append({**task, **state_row, "updated_at": state.get("updated_at")})
-        if state["status"] != "accepted":
+        if state["status"] not in {"accepted", "falsified"}:
             waiting.append(state_row)
     assignment = _assignment(tasks, states, deps)
     acceptance = next(task for task in tasks if task["kind"] == "acceptance")
@@ -402,6 +410,17 @@ def load_work_view(
         return view
 
 
+def reverse_project_declared(goal: str, materials: Sequence[str]) -> bool:
+    """A reverse project is declared by a goal prefix or an exact material marker.
+
+    A later mention of reverse research inside a forward goal is not a declaration.
+    """
+    stripped = goal.strip()
+    if stripped.startswith("逆向：") or stripped.startswith("逆向:"):
+        return True
+    return any(item.strip() == "project_kind: reverse" for item in materials)
+
+
 def compile_customer_goal(
     *,
     project: str,
@@ -409,6 +428,7 @@ def compile_customer_goal(
     materials: Sequence[str],
     completion_criteria: Sequence[Mapping[str, str]],
     unknowns: Sequence[Mapping[str, Any]] = (),
+    reverse: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Turn one customer goal into a whole-project plan. No provider and no I/O."""
     if not isinstance(goal, str) or not goal.strip():
@@ -452,14 +472,26 @@ def compile_customer_goal(
         depends=("integrate-product",),
     )
     acceptance["covers"] = [criterion["id"] for criterion in completion_criteria]
+    pm = {
+        "goal": goal.strip(),
+        "materials": list(materials),
+        "completion_criteria": [dict(item) for item in completion_criteria],
+    }
+    if reverse is not None:
+        pm["kind"] = "reverse"
+        for key in ("reference", "input_domain", "comparison", "tolerance"):
+            value = reverse.get(key)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"reverse project {key.replace('_', ' ')} is required")
+            pm[key] = value.strip()
+        examples = reverse.get("counterexamples")
+        if not isinstance(examples, Sequence) or isinstance(examples, str) or not examples:
+            raise ValueError("reverse project counterexamples are required")
+        pm["counterexamples"] = [str(item) for item in examples]
     plan = {
         "schema": "engineering.work-plan.v1",
         "project": project,
-        "pm": {
-            "goal": goal.strip(),
-            "materials": list(materials),
-            "completion_criteria": [dict(item) for item in completion_criteria],
-        },
+        "pm": pm,
         "tasks": [*research_tasks, *work, integration, acceptance],
     }
     freeze_work_plan(plan)
@@ -505,6 +537,121 @@ def _stored_work_attempt(connection: Any, attempt_id: str) -> dict[str, Any] | N
     return record
 
 
+
+def _bind_isolated_claim(
+    workspace: str,
+    *,
+    attempt_id: str,
+    plan_sha256: str,
+    task_id: str,
+    agent_id: str,
+    pool_id: str,
+) -> str:
+    """Bind one claim directory under the owning workspace runtime root."""
+    root = Path(workspace)
+    if not root.is_dir():
+        raise ValueError("claim workspace is not a directory")
+    relative = f".polaris/runtime/engineering/claims/{attempt_id}"
+    guarded_create_directory(str(root), relative, parents=True, exist_ok=True)
+    bound = (root / relative).resolve()
+    runtime = (root / ".polaris" / "runtime").resolve()
+    if runtime != bound and runtime not in bound.parents:
+        raise ValueError("claim directory escaped the runtime root")
+    marker = bound / "CLAIM.json"
+    identity = {
+        "schema": "polaris.engineering.claim.v1",
+        "attempt_id": attempt_id,
+        "plan_sha256": plan_sha256,
+        "task_id": task_id,
+        "agent_id": agent_id,
+        "pool_id": pool_id,
+        "workspace": str(root.resolve()),
+        "isolated_workspace": str(bound),
+    }
+    if marker.is_file():
+        current = json.loads(marker.read_text(encoding="utf-8"))
+        if not isinstance(current, dict) or any(current.get(key) != value for key, value in identity.items()):
+            raise ValueError("claim directory already bound to different work")
+        return str(current["isolated_workspace"])
+    marker.write_text(json.dumps(identity, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return str(bound)
+
+
+def _stored_isolated_workspace(existing: Mapping[str, Any]) -> str | None:
+    detail = json.loads(existing["detail_json"])
+    if not isinstance(detail, dict):
+        raise ValueError("invalid stored work attempt")
+    value = detail.get("isolated_workspace")
+    if value is None:
+        return None
+    if type(value) is not str or not value:
+        raise ValueError("stored claim workspace is invalid")
+    return value
+
+
+
+def _consumed_upstream(connection: Any, plan_sha256: str, document: Mapping[str, Any], task_id: str) -> list[dict[str, Any]]:
+    """Freeze the dependency conclusions visible at claim. Do not copy file bytes."""
+    task = _task_def(document, task_id)
+    states = _states(connection, plan_sha256)
+    packet: list[dict[str, Any]] = []
+    for dep in task["depends_on"]:
+        state = states[dep]
+        evidence = []
+        for item in state.get("evidence") or []:
+            if isinstance(item, dict) and item.get("kind") and item.get("ref"):
+                evidence.append({"kind": str(item["kind"]), "ref": str(item["ref"])})
+        packet.append(
+            {
+                "id": dep,
+                "status": state["status"],
+                "candidate_sha256": state.get("candidate_sha256"),
+                "evidence": evidence[:32],
+                "failure": state.get("failure"),
+            }
+        )
+    return packet
+
+
+def _frozen_reverse(pm: object) -> dict[str, Any] | None:
+    """The five reverse facts, or None for a forward plan."""
+    if not isinstance(pm, Mapping) or pm.get("kind") != "reverse":
+        return None
+    examples = pm.get("counterexamples")
+    return {
+        "reference": pm.get("reference"),
+        "input_domain": pm.get("input_domain"),
+        "comparison": pm.get("comparison"),
+        "tolerance": pm.get("tolerance"),
+        "counterexamples": list(examples) if isinstance(examples, list) else examples,
+    }
+
+
+def work_instruction(
+    document: Mapping[str, Any],
+    task: Mapping[str, Any],
+    materials: Mapping[str, Any],
+    consumed_upstream: list[dict[str, Any]] | None,
+) -> str:
+    """The exact task request. Missing upstream stays null rather than becoming an accepted result."""
+    body: dict[str, Any] = {
+        "project": document["project"],
+        "goal": document["pm"]["goal"],
+        "task": task,
+        "materials": materials,
+        "consumed_upstream": consumed_upstream,
+    }
+    reverse = _frozen_reverse(document.get("pm"))
+    if reverse is not None:
+        body["reverse"] = reverse
+    return (
+        "Implement only this work-plan task in the bound worker workspace. "
+        "Use the supplied frozen inputs and the recorded upstream conclusions. "
+        "Do not treat a missing, falsified, or recheck upstream as an accepted current result.\n"
+        + json.dumps(body, ensure_ascii=False, sort_keys=True)
+    )
+
+
 def claim_work(
     store: EngineeringSessionStore,
     *,
@@ -543,9 +690,14 @@ def claim_work(
                 or (auto_dispatch is not None and json.loads(existing["detail_json"]).get("auto_dispatch") != auto_dispatch)
             ):
                 raise EngineeringSessionConflictError("attempt identity reused for different work")
-            return {"replayed": True, "attempt_id": attempt_id, "view": _load_view(store, connection, plan_sha256)}
+            return {
+                "replayed": True,
+                "attempt_id": attempt_id,
+                "isolated_workspace": _stored_isolated_workspace(existing),
+                "view": _load_view(store, connection, plan_sha256),
+            }
         task_row = _task_row(connection, plan_sha256, task_id)
-        if task_row["status"] != "ready":
+        if task_row["status"] not in {"ready", "recheck"}:
             task_def = _task_def(document, task_id)
             states = _states(connection, plan_sha256)
             unmet = [dep for dep in task_def["depends_on"] if states[dep]["status"] != "accepted"]
@@ -578,25 +730,42 @@ def claim_work(
             ).fetchone()
             if int(held["held"]) >= slots:
                 raise ValueError("capacity exhausted")
+        isolated_workspace = _bind_isolated_claim(
+            workspace,
+            attempt_id=attempt_id,
+            plan_sha256=plan_sha256,
+            task_id=task_id,
+            agent_id=agent_id,
+            pool_id=pool_id,
+        )
         now = time.time()
         updated = connection.execute(
             """UPDATE engineering_work_tasks
                SET status='claimed', holder=?, attempt_id=?, updated_at=?
-               WHERE plan_sha256=? AND task_id=? AND status='ready'""",
+               WHERE plan_sha256=? AND task_id=? AND status IN ('ready', 'recheck')""",
             (agent_id, attempt_id, now, plan_sha256, task_id),
         )
         if updated.rowcount != 1:
             raise ValueError("task already claimed")
+        detail = {
+            "offer": offer,
+            "isolated_workspace": isolated_workspace,
+            "claimer_pid": os.getpid(),
+            "consumed_upstream": _consumed_upstream(connection, plan_sha256, document, task_id),
+        }
+        if auto_dispatch:
+            detail["auto_dispatch"] = auto_dispatch
         connection.execute(
             """INSERT INTO engineering_work_attempts (
                    attempt_id, plan_sha256, task_id, agent_id, pool_id, slots, status,
                    workspace, candidate_sha256, evidence_json, detail_json, created_at, updated_at
                ) VALUES (?, ?, ?, ?, ?, ?, 'reserved', ?, NULL, '[]', ?, ?, ?)""",
-            (attempt_id, plan_sha256, task_id, agent_id, pool_id, slots, workspace, _dump({"offer": offer, **({"auto_dispatch": auto_dispatch} if auto_dispatch else {})}), now, now),
+            (attempt_id, plan_sha256, task_id, agent_id, pool_id, slots, workspace, _dump(detail), now, now),
         )
         return {
             "replayed": False,
             "attempt_id": attempt_id,
+            "isolated_workspace": isolated_workspace,
             "view": _changed_view(store, connection, plan_sha256, attempt_id=attempt_id),
         }
 
@@ -650,12 +819,17 @@ def judge_work(
     findings: Sequence[Mapping[str, str]] = (),
     located_task_ids: Sequence[str] = (),
     reviewed_candidate_sha256: str | None = None,
+    research_outcome: str | None = None,
 ) -> dict[str, Any]:
     """Bind a QA verdict to the submitted candidate. Declarations cannot approve."""
     if actor != "operator":
         raise PermissionError("only the plan operator can record this verdict; independent QA requires a native review")
     if type(approved) is not bool:
         raise ValueError("approved must be a boolean")
+    if research_outcome not in {None, "falsified"}:
+        raise ValueError("unsupported research outcome")
+    if research_outcome == "falsified" and approved:
+        raise ValueError("a falsified hypothesis is not an acceptance")
     with _plan_transaction(store, plan_sha256) as connection:
         attempt = _attempt(connection, attempt_id, plan_sha256)
         if attempt["status"] != "submitted":
@@ -671,6 +845,36 @@ def judge_work(
         deed_refs = {item["ref"] for item in deeds}
         insufficient = any(str(ref) == "declaration" or str(ref).startswith("declaration:") for ref in deed_refs)
         mismatch = reviewed_candidate_sha256 is not None and reviewed_candidate_sha256 != attempt["candidate_sha256"]
+        if research_outcome == "falsified":
+            if task["kind"] != "research":
+                raise ValueError("only a research task can close on a falsified hypothesis")
+            if insufficient or mismatch or not deeds:
+                raise ValueError("falsified research requires the checked evidence")
+            now = time.time()
+            failure = {
+                "falsified": {
+                    "question": task.get("question"),
+                    "comparison": task.get("comparison"),
+                    "end_condition": task.get("end_condition"),
+                }
+            }
+            connection.execute(
+                """UPDATE engineering_work_tasks
+                   SET status='falsified', failure_json=?, updated_at=?
+                   WHERE plan_sha256=? AND task_id=? AND attempt_id=?""",
+                (_dump(failure), now, plan_sha256, task["id"], attempt_id),
+            )
+            connection.execute(
+                """UPDATE engineering_work_attempts
+                   SET status='falsified', detail_json=json_patch(detail_json, ?), updated_at=?
+                   WHERE attempt_id=?""",
+                (_dump({"failure": failure, "verdict_source": "operator"}), now, attempt_id),
+            )
+            return {"applied": True, "view": _changed_view(store, connection, plan_sha256, attempt_id=attempt_id)}
+        if approved and _stale_consumed_upstream(connection, plan_sha256, document, attempt):
+            return _release_stale_submission(
+                store, connection, plan_sha256=plan_sha256, document=document, task=task, attempt_id=attempt_id,
+            )
         if approved and (insufficient or mismatch):
             return _return_candidate(
                 store,
@@ -732,9 +936,95 @@ def judge_work(
                 attempt_id,
             ),
         )
+        rechecked: list[str] = []
         if approved:
+            previous = _prior_accepted_candidate(connection, plan_sha256, str(task["id"]), attempt_id)
+            current = str(attempt["candidate_sha256"] or "")
+            if previous and previous != current:
+                rechecked = _recheck_accepted_consumers(
+                    connection, plan_sha256, document, str(task["id"]), previous, current
+                )
             _promote(connection, plan_sha256, document)
-        return {"applied": True, "view": _changed_view(store, connection, plan_sha256, attempt_id=attempt_id)}
+        return {
+            "applied": True,
+            "view": _changed_view(
+                store,
+                connection,
+                plan_sha256,
+                attempt_id=attempt_id,
+                extra={"rechecked_tasks": rechecked} if rechecked else None,
+            ),
+        }
+
+
+
+def claimer_process_alive(pid: object) -> bool | None:
+    """None means the reservation has no usable process identity."""
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+    try:
+        data = Path(f"/proc/{pid}/stat").read_bytes()
+    except OSError:
+        return True
+    marker = data.rfind(b")")
+    if marker < 0 or marker + 2 >= len(data):
+        return True
+    return data[marker + 2:marker + 3] != b"Z"
+
+
+def _plan_states(store: EngineeringSessionStore) -> list[tuple[str, dict[str, Any]]]:
+    """Read durable plan snapshots. Do not create the session's temporary projection."""
+    with store._connection() as connection:
+        columns = {row[1] for row in connection.execute("PRAGMA main.table_info(engineering_work_plans)")}
+        if "state_json" not in columns:
+            return []
+        rows = connection.execute("SELECT plan_sha256, state_json FROM main.engineering_work_plans").fetchall()
+    states: list[tuple[str, dict[str, Any]]] = []
+    for row in rows:
+        parsed = json.loads(row["state_json"] or "{}")
+        states.append((str(row["plan_sha256"]), parsed if isinstance(parsed, dict) else {}))
+    return states
+
+
+def reserved_work_attempts(store: EngineeringSessionStore) -> list[dict[str, Any]]:
+    """Read reserved attempts from the durable plan snapshot."""
+    found: list[dict[str, Any]] = []
+    for plan_sha256, state in _plan_states(store):
+        attempts = state.get("attempts")
+        if not isinstance(attempts, dict):
+            continue
+        for item in attempts.values():
+            if not isinstance(item, dict) or item.get("status") != "reserved":
+                continue
+            detail = item.get("detail_json")
+            if isinstance(detail, str):
+                detail = json.loads(detail)
+            found.append(
+                {
+                    "attempt_id": str(item["attempt_id"]),
+                    "plan_sha256": plan_sha256,
+                    "detail": detail if isinstance(detail, dict) else {},
+                }
+            )
+    return found
+
+
+def recorded_attempt_ids(store: EngineeringSessionStore) -> set[str]:
+    found: set[str] = set()
+    for _plan, state in _plan_states(store):
+        attempts = state.get("attempts")
+        if not isinstance(attempts, dict):
+            continue
+        found.update(str(item["attempt_id"]) for item in attempts.values() if isinstance(item, dict) and item.get("attempt_id"))
+    return found
 
 
 def reconcile_work_attempt(
@@ -781,6 +1071,85 @@ def reconcile_work_attempt(
         return {"applied": True, "view": _changed_view(store, connection, plan_sha256, attempt_id=attempt_id)}
 
 
+def revise_accepted_task(store: EngineeringSessionStore, *, plan_sha256: str, task_id: str) -> dict[str, Any]:
+    """Open a new attempt on an accepted deliverable. The old candidate and verdict stay."""
+    _require_id(task_id, "task")
+    with _plan_transaction(store, plan_sha256) as connection:
+        document = _document(connection, plan_sha256)
+        task = _task_def(document, task_id)
+        if task["kind"] == "acceptance":
+            raise ValueError("acceptance is closed by a new upstream candidate, not by revising the verdict task")
+        row = _task_row(connection, plan_sha256, task_id)
+        if row["status"] != "accepted" or not row["candidate_sha256"]:
+            raise ValueError("revision requires an accepted candidate")
+        status = "ready" if _deps_accepted(connection, plan_sha256, document, task) else "blocked"
+        now = time.time()
+        connection.execute(
+            """UPDATE engineering_work_tasks
+               SET status=?, holder=NULL, attempt_id=NULL, updated_at=?
+               WHERE plan_sha256=? AND task_id=? AND status='accepted'""",
+            (status, now, plan_sha256, task_id),
+        )
+        return {"applied": True, "view": _changed_view(store, connection, plan_sha256)}
+
+
+
+def _prior_accepted_candidate(connection: Any, plan_sha256: str, task_id: str, attempt_id: str) -> str | None:
+    row = connection.execute(
+        """SELECT candidate_sha256 FROM engineering_work_attempts
+           WHERE plan_sha256=? AND task_id=? AND status='accepted' AND attempt_id!=?
+             AND candidate_sha256 IS NOT NULL
+           ORDER BY updated_at DESC, rowid DESC LIMIT 1""",
+        (plan_sha256, task_id, attempt_id),
+    ).fetchone()
+    return None if row is None else str(row["candidate_sha256"])
+
+
+def _accepted_consumers(document: Mapping[str, Any], upstream_id: str) -> list[str]:
+    children: dict[str, list[str]] = {}
+    for task in document["tasks"]:
+        for dep in task["depends_on"]:
+            children.setdefault(str(dep), []).append(str(task["id"]))
+    ordered: list[str] = []
+    seen: set[str] = set()
+    pending = list(children.get(upstream_id, []))
+    while pending:
+        current = pending.pop(0)
+        if current in seen:
+            continue
+        seen.add(current)
+        ordered.append(current)
+        pending.extend(children.get(current, []))
+    return ordered
+
+
+def _recheck_accepted_consumers(
+    connection: Any,
+    plan_sha256: str,
+    document: Mapping[str, Any],
+    upstream_id: str,
+    previous: str,
+    current: str,
+) -> list[str]:
+    """Mark accepted outputs that consumed the old upstream version. Leave live attempts alone."""
+    reason = _dump({"recheck": {"upstream": upstream_id, "from": previous, "to": current}})
+    now = time.time()
+    marked: list[str] = []
+    for task_id in _accepted_consumers(document, upstream_id):
+        row = _task_row(connection, plan_sha256, task_id)
+        if row["status"] != "accepted":
+            continue
+        updated = connection.execute(
+            """UPDATE engineering_work_tasks
+               SET status='recheck', holder=NULL, attempt_id=NULL, failure_json=?, updated_at=?
+               WHERE plan_sha256=? AND task_id=? AND status='accepted'""",
+            (reason, now, plan_sha256, task_id),
+        )
+        if updated.rowcount == 1:
+            marked.append(task_id)
+    return marked
+
+
 def reopen_work_task(store: EngineeringSessionStore, *, plan_sha256: str, task_id: str) -> dict[str, Any]:
     """Return a rejected task to the ready set without deleting its failure record."""
     _require_id(task_id, "task")
@@ -823,6 +1192,33 @@ def _unknown_capacity(*, reserved: int | None) -> dict[str, Any]:
     }
 
 
+def _stale_consumed_upstream(
+    connection: Any, plan_sha256: str, document: Mapping[str, Any], attempt: Any,
+) -> str | None:
+    """Refuse a verdict that still treats an older dependency version as current."""
+    task = _task_def(document, str(attempt["task_id"]))
+    deps = [str(dep) for dep in task["depends_on"]]
+    if not deps:
+        return None
+    detail = json.loads(str(attempt["detail_json"] or "{}"))
+    frozen = detail.get("consumed_upstream")
+    if not isinstance(frozen, list):
+        return "stale_upstream"
+    recorded = {item.get("id"): item for item in frozen if isinstance(item, dict)}
+    states = _states(connection, plan_sha256)
+    for dep in deps:
+        current = states[dep]
+        item = recorded.get(dep)
+        if (
+            not isinstance(item, dict)
+            or item.get("status") != "accepted"
+            or current["status"] != "accepted"
+            or item.get("candidate_sha256") != current.get("candidate_sha256")
+        ):
+            return "stale_upstream"
+    return None
+
+
 def _return_candidate(
     store: EngineeringSessionStore,
     connection: Any,
@@ -852,6 +1248,36 @@ def _return_candidate(
     return {
         "applied": False,
         "reason": reason,
+        "view": _changed_view(store, connection, plan_sha256, attempt_id=attempt_id),
+    }
+
+
+def _release_stale_submission(
+    store: EngineeringSessionStore,
+    connection: Any,
+    *,
+    plan_sha256: str,
+    document: Mapping[str, Any],
+    task: Mapping[str, Any],
+    attempt_id: str,
+) -> dict[str, Any]:
+    """Drop a stale submission back to the ready set without treating it as current."""
+    now = time.time()
+    status = "ready" if _deps_accepted(connection, plan_sha256, document, task) else "blocked"
+    failure = {"reason": "stale_upstream"}
+    connection.execute(
+        """UPDATE engineering_work_tasks
+           SET status=?, holder=NULL, attempt_id=NULL, failure_json=?, updated_at=?
+           WHERE plan_sha256=? AND task_id=?""",
+        (status, _dump(failure), now, plan_sha256, task["id"]),
+    )
+    connection.execute(
+        "UPDATE engineering_work_attempts SET status='rejected', detail_json=json_patch(detail_json, ?), updated_at=? WHERE attempt_id=?",
+        (_dump({"failure": failure, "verdict_source": "operator"}), now, attempt_id),
+    )
+    return {
+        "applied": False,
+        "reason": "stale_upstream",
         "view": _changed_view(store, connection, plan_sha256, attempt_id=attempt_id),
     }
 
@@ -966,6 +1392,37 @@ def _criterion_task(
     return task
 
 
+def _validate_pm(pm: object) -> None:
+    if not isinstance(pm, dict):
+        raise ValueError("work plan PM section must contain goal, materials and completion criteria")
+    kind = pm.get("kind", "forward")
+    if kind not in {"forward", "reverse"}:
+        raise ValueError("work plan kind must be forward or reverse")
+    if kind == "forward":
+        if set(pm) - {"kind"} != _PM_KEYS:
+            raise ValueError("work plan PM section must contain goal, materials and completion criteria")
+        return
+    missing = sorted(_PM_REVERSE_KEYS - set(pm))
+    extra = set(pm) - (_PM_KEYS | _PM_REVERSE_KEYS | {"kind"})
+    if missing or extra or pm.get("kind") != "reverse":
+        detail = ", ".join(missing) if missing else "unexpected fields"
+        raise ValueError(
+            "reverse project must fix reference, input domain, comparison, tolerance and counterexamples; "
+            f"missing {detail}"
+        )
+    for key in ("reference", "input_domain", "comparison", "tolerance"):
+        value = pm.get(key)
+        if not isinstance(value, str) or not value.strip() or "\0" in value:
+            raise ValueError(f"reverse project {key.replace('_', ' ')} is required")
+    examples = pm.get("counterexamples")
+    if (
+        not isinstance(examples, list)
+        or not examples
+        or any(not isinstance(item, str) or not item.strip() or "\0" in item for item in examples)
+    ):
+        raise ValueError("reverse project counterexamples are required")
+
+
 def _validate_plan(plan: object) -> None:
     if not isinstance(plan, dict) or set(plan) != _PLAN_KEYS or plan.get("schema") != "engineering.work-plan.v1":
         raise ValueError("unsupported work plan schema")
@@ -973,9 +1430,8 @@ def _validate_plan(plan: object) -> None:
     if not isinstance(project, str) or not _ID.fullmatch(project):
         raise ValueError("invalid work plan project")
     pm = plan.get("pm")
-    if not isinstance(pm, dict) or set(pm) != _PM_KEYS:
-        raise ValueError("work plan PM section must contain goal, materials and completion criteria")
-    if not isinstance(pm.get("goal"), str) or not pm["goal"].strip():
+    _validate_pm(pm)
+    if not isinstance(pm, dict) or not isinstance(pm.get("goal"), str) or not pm["goal"].strip():
         raise ValueError("work plan goal is required")
     materials = pm.get("materials")
     if not isinstance(materials, list) or any(not isinstance(item, str) or not item.strip() for item in materials):
@@ -1180,12 +1636,38 @@ def _assignment(
                 "earlier_delivery": f"先完成「{ready[0]['deliverable']}」，其余未完成工作都在等它",
             }
     if ready:
-        names = "、".join(task["deliverable"] for task in ready)
+        from graphlib import TopologicalSorter
+
+        children: dict[str, list[str]] = {task["id"]: [] for task in tasks}
+        for task in tasks:
+            for dep in deps.get(task["id"], ()):
+                children.setdefault(str(dep), []).append(task["id"])
+        order = {task["id"]: index for index, task in enumerate(tasks)}
+        pending = {task["id"] for task in tasks if states[task["id"]]["status"] != "accepted"}
+        graph = {
+            task_id: [dep for dep in deps.get(task_id, ()) if dep in pending]
+            for task_id in pending
+        }
+        lengths: dict[str, int] = {}
+        for task_id in reversed(tuple(TopologicalSorter(graph).static_order())):
+            kids = [child for child in children.get(task_id, ()) if child in pending]
+            lengths[task_id] = 1 + (max(lengths[child] for child in kids) if kids else 0)
+
+        def remaining_chain(task_id: str) -> int:
+            return lengths.get(task_id, 1)
+
+        ready.sort(key=lambda task: (-remaining_chain(task["id"]), order.get(task["id"], len(order))))
+        first = ready[0]
+        others = "、".join(task["deliverable"] for task in ready[1:])
+        if others and remaining_chain(first["id"]) > remaining_chain(ready[1]["id"]):
+            earlier = f"先领取「{first['deliverable']}」，它在当前最长未完成依赖链上；其余可同时领取：{others}"
+        else:
+            earlier = "还可同时领取：" + "、".join(task["deliverable"] for task in ready)
         return {
             "mode": "independent",
             "task_ids": [task["id"] for task in ready],
             "useful": True,
-            "earlier_delivery": f"还可同时领取：{names}",
+            "earlier_delivery": earlier,
         }
     return {"mode": "waiting", "task_ids": [], "useful": False, "earlier_delivery": "没有可领取的任务"}
 
@@ -1333,9 +1815,14 @@ def _attempt_projection(connection: Any, plan_sha256: str) -> tuple[list[dict[st
                   json_extract(detail_json, '$.offer.slots') AS offered_slots,
                   json_extract(detail_json, '$.offer.subscription_remainder') AS subscription_remainder_at_claim,
                   json_extract(detail_json, '$.transitions') AS transitions,
+                  json_extract(detail_json, '$.consumed_upstream') AS consumed_upstream,
                   json_extract(detail_json, '$.verdict_source') AS verdict_source,
                   json_extract(detail_json, '$.qa_binding') AS qa_binding,
                   json_extract(detail_json, '$.auto_dispatch') AS auto_dispatch,
+                  json_extract(detail_json, '$.integration_conflict.path') AS conflict_path,
+                  json_extract(detail_json, '$.integration_conflict.retained_sha256') AS retained_version,
+                  json_extract(detail_json, '$.integration_conflict.rejected_sha256') AS rejected_version,
+                  json_extract(detail_json, '$.isolated_workspace') AS isolated_workspace,
                   (SELECT json_group_array(substr(json_extract(e.value, '$.ref'), 11))
                    FROM json_each(evidence_json) AS e
                    WHERE json_extract(e.value, '$.kind')='artifact'
@@ -1348,6 +1835,8 @@ def _attempt_projection(connection: Any, plan_sha256: str) -> tuple[list[dict[st
     for row in rows:
         attempt = dict(row)
         attempt["transitions"] = json.loads(attempt["transitions"] or "[]")
+        raw_upstream = attempt.get("consumed_upstream")
+        attempt["consumed_upstream"] = None if raw_upstream is None else json.loads(raw_upstream)
         attempt["candidate_artifacts"] = json.loads(attempt["candidate_artifacts"])
         attempt["qa_binding"] = json.loads(attempt["qa_binding"]) if attempt["qa_binding"] else None
         attempt["auto_dispatch"] = json.loads(attempt["auto_dispatch"]) if attempt["auto_dispatch"] else None
@@ -1446,6 +1935,9 @@ def work_qa_request(view: Mapping[str, Any], attempt_id: str) -> dict[str, Any]:
         "goal": view["pm"]["goal"],
         "materials": view["pm"]["materials"],
     }
+    reverse = _frozen_reverse(view.get("pm"))
+    if reverse is not None:
+        identity["reverse"] = reverse
     instruction = "\n".join(
         [
             "Independently verify the current submitted product against every frozen criterion.",
@@ -1460,13 +1952,42 @@ def work_qa_request(view: Mapping[str, Any], attempt_id: str) -> dict[str, Any]:
         raise ValueError("independent QA request exceeds the work plan size limit")
     if extract_goal_clauses(instruction) != clauses:
         raise ValueError("native reviewer cannot cover all frozen plan criteria in one run")
-    return {
+    request = {
         "request_key": "wpqa-" + hashlib.sha256(instruction.encode("utf-8")).hexdigest(),
         "instruction": instruction,
         "criteria": criteria,
         "candidate_sha256": candidate,
         "candidate_artifacts": artifacts,
+        "acceptance_attempt_id": attempt_id,
+        "pool_id": attempts[attempt_id]["pool_id"],
     }
+    if reverse is not None:
+        request["reverse"] = reverse
+    return request
+
+
+def reverse_product_close_block(request: Mapping[str, Any], verdict: object) -> str | None:
+    """Keep a reverse product open until acceptance binds the five facts and the verdict cites them.
+
+    Forward plans return None and keep their existing close path.
+    """
+    reverse = request.get("reverse")
+    if not isinstance(reverse, Mapping):
+        return None
+    instruction = request.get("instruction")
+    if not isinstance(instruction, str) or _dump(dict(reverse)) not in instruction:
+        return (
+            "reverse acceptance instruction is not bound to reference, input domain, "
+            "comparison, tolerance and counterexamples"
+        )
+    citation = verdict.get("reverse_citation") if isinstance(verdict, Mapping) else None
+    if (
+        not isinstance(citation, Mapping)
+        or citation.get("comparison") != reverse.get("comparison")
+        or citation.get("counterexamples") != reverse.get("counterexamples")
+    ):
+        return "reverse verdict must cite the comparison method and counterexamples"
+    return None
 
 
 def bind_work_qa(
@@ -1569,6 +2090,7 @@ def _changed_view(
     published: bool = False,
     attempt_id: str | None = None,
     transition: str | None = None,
+    extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Stage the projection on the store's ordered callback, which runs only after commit."""
     if not published:
@@ -1576,9 +2098,23 @@ def _changed_view(
     if attempt_id is not None:
         attempt = _attempt(connection, attempt_id, plan_sha256)
         detail = json.loads(attempt["detail_json"])
-        detail.setdefault("transitions", []).append(
-            {"kind": transition or attempt["status"], "status": attempt["status"], "at": attempt["updated_at"]}
-        )
+        transitions = detail.setdefault("transitions", [])
+        previous = transitions[-1] if transitions else {}
+        task_row = connection.execute(
+            "SELECT status FROM engineering_work_tasks WHERE plan_sha256=? AND task_id=?",
+            (plan_sha256, attempt["task_id"]),
+        ).fetchone()
+        record = {
+            "kind": transition or attempt["status"],
+            "status": attempt["status"],
+            "from": previous.get("status"),
+            "task_status": None if task_row is None else str(task_row["status"]),
+            "task_from": previous.get("task_status"),
+            "at": attempt["updated_at"],
+        }
+        if extra:
+            record.update(extra)
+        transitions.append(record)
         connection.execute(
             "UPDATE engineering_work_attempts SET detail_json=? WHERE attempt_id=?", (_dump(detail), attempt_id)
         )

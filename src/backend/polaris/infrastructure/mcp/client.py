@@ -210,14 +210,22 @@ def load_server_configs(raw: str | None = None) -> list[dict[str, Any]]:
         url = item.get("url")
         if not command and not url:
             raise McpServerError(f"MCP server {name!r} 缺少 command/url")
+        if "enabled_tools" not in item or item.get("enabled_tools") is None:
+            enabled_tools = None
+        elif isinstance(item.get("enabled_tools"), list):
+            enabled_tools = [str(value) for value in item["enabled_tools"]]
+        else:
+            raise McpServerError(f"MCP server {name!r} 的 enabled_tools 必须是工具名数组")
         result.append(
             {
                 "name": name,
                 "command": [str(part) for part in command] if command else None,
                 "url": str(url) if url else None,
-                "enabled_tools": [str(value) for value in (item.get("enabled_tools") or [])],
+                "enabled_tools": enabled_tools,
                 "cwd": str(item["cwd"]) if item.get("cwd") else None,
                 "env": dict(item["env"]) if isinstance(item.get("env"), dict) else {},
+                "category": str(item["category"]) if item.get("category") else None,
+                "timeout": float(item["timeout"]) if item.get("timeout") is not None else 60.0,
             }
         )
     return result

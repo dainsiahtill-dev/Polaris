@@ -1,10 +1,12 @@
 import { useMemo, useState } from 'react';
+import { DispatchLedger } from './DispatchLedger';
 import { DispatchScene } from './DispatchScene';
 import { DispatchGoalForm } from './DispatchGoalForm';
 import { DispatchBatch } from './DispatchBatch';
 import type { DispatchAgent, DispatchIdentity } from './dispatchGraph';
+import { closeBlockDetail, statusLabel } from './dispatchGraph';
 import { useDispatchPlan } from './useDispatchPlan';
-import { quotaLines } from './quota';
+import { STALE_START_SOURCE, concealConfirmedStarts, concealDispatchable, externalHoldLine, poolLines, quotaLines, startLines, subjectLines } from './quota';
 import { WORK_PLAN_PROMPTS, type WorkPlanView } from './workPlan';
 
 const QUESTIONS = [
@@ -40,24 +42,25 @@ export function DispatchConsole({
   const { error, loading, readAt } = binding;
   const view = useMemo(() => {
     const v = binding.view;
-    if (!v?.capacity) return v;
-    if (
+    if (!v) return v;
+    const observed =
       binding.connected &&
       !binding.stale &&
-      (v.capacity.observationMode === 'runtime.v2' ? binding.capacityLive : binding.live)
-    )
-      return v;
+      (v.capacity
+        ? v.capacity.observationMode === 'runtime.v2'
+          ? binding.capacityLive
+          : binding.live
+        : binding.live);
+    if (observed) return v;
     return {
       ...v,
-      capacity: {
-        ...v.capacity,
-        dispatchable: null,
-        unknown: [
-          { field: 'dispatchable', source: '尚无当前可用的实时观测' },
-          ...v.capacity.unknown.filter((x) => x.field !== 'dispatchable'),
-        ],
-        pools: v.capacity.pools?.map((p) => ({ ...p, dispatchable: null })),
-      },
+      capacity: v.capacity
+        ? {
+            ...v.capacity,
+            ...concealDispatchable(v.capacity, '尚无当前可用的实时观测'),
+          }
+        : v.capacity,
+      starts: concealConfirmedStarts(v.starts, STALE_START_SOURCE),
     };
   }, [binding.view, binding.live, binding.connected, binding.capacityLive, binding.stale]);
   const agents = useMemo(() => {
@@ -139,15 +142,7 @@ export function DispatchConsole({
           正在读取计划…
         </p>
       )}
-      <DispatchGoalForm
-        key={workspace}
-        workspace={workspace}
-        onPublished={(key) => {
-          if (key === requestKey) void binding.refresh();
-          else setSelection({ workspace, key });
-        }}
-      />
-      <div className="px-3 pt-3 md:px-6">
+      <div className="min-h-0 px-3 pt-3 md:px-6">
         <DispatchScene
           key={JSON.stringify([workspace, view?.planSha256])}
           view={view}
@@ -156,6 +151,14 @@ export function DispatchConsole({
           observation={observation}
         />
       </div>
+      <DispatchGoalForm
+        key={workspace}
+        workspace={workspace}
+        onPublished={(key) => {
+          if (key === requestKey) void binding.refresh();
+          else setSelection({ workspace, key });
+        }}
+      />
       <div className="grid gap-4 px-6 py-5 lg:grid-cols-[minmax(0,1.4fr)_minmax(16rem,0.6fr)]">
         <section className="space-y-4">
           {view && !view.published && (
@@ -191,6 +194,7 @@ export function DispatchConsole({
               </ul>
             </article>
           )}
+          <DispatchLedger view={view} />
           {QUESTIONS.map((question) => (
             <article
               key={question.id}
@@ -281,8 +285,31 @@ export function DispatchConsole({
                   {line.label} {line.text}
                 </li>
               ))}
+              {poolLines(view?.capacity ?? null).map((line) => (
+                <li key={line.label}>
+                  {line.label} {line.text}
+                </li>
+              ))}
+              {subjectLines(view?.capacity ?? null).map((line) => (
+                <li key={'subject-' + line.label}>
+                  {line.label} {line.text}
+                </li>
+              ))}
+              <li>
+                {externalHoldLine(view?.capacity ?? null).label} {externalHoldLine(view?.capacity ?? null).text}
+              </li>
+              {startLines(view?.starts ?? null).map((line) => (
+                <li key={line.label}>
+                  {line.label} {line.text}
+                </li>
+              ))}
             </ul>
-            <p className="mt-1 text-xs text-[var(--cx-ink-faint)]">订阅余量由共享池的观测确定。</p>
+            {view?.starts?.budget && (
+              <p className="mt-1 text-xs text-[var(--cx-ink-faint)]">{view.starts.budget}</p>
+            )}
+            <p className="mt-1 text-xs text-[var(--cx-ink-faint)]">
+              账户余额读不到时，可派数保持未知。提供商行显示配置并发和本地上界。确认开工数不是可派数，断线后改为未知。
+            </p>
           </article>
           <article className="rounded-lg border border-[var(--cx-line)] bg-white px-4 py-4">
             <h2 className="text-sm">执行者</h2>
@@ -319,7 +346,7 @@ export function DispatchConsole({
             <h2 className="text-sm">观测</h2>
             <p className="mt-2 text-sm">{observation}</p>
             <p className="mt-1 text-xs text-[var(--cx-ink-faint)]">
-              {readAt ? `这一次读取于 ${readAt}` : '还没有读取'}。断线后不会把旧画面当成新的可派数。
+              {readAt ? `这一次读取于 ${readAt}` : '还没有读取'}。断线后不会把旧画面当成新的可派数，也不会当成已确认开工数。
             </p>
           </article>
         </aside>
@@ -363,6 +390,12 @@ function QuestionAnswer({ id, view }: { id: string; view: WorkPlanView | null })
         {view.materials.length > 0 && (
           <p className="text-[var(--cx-ink-dim)]">已有资料：{view.materials.join('、')}</p>
         )}
+        {view.reverse && (
+          <p className="text-[var(--cx-ink-dim)]">
+            逆向对照：{view.reverse.reference} · {view.reverse.inputDomain} · {view.reverse.comparison} ·{' '}
+            {view.reverse.tolerance} · 反例 {view.reverse.counterexamples.join('、')}
+          </p>
+        )}
         {view.openQuestions.length > 0 && (
           <ul className="space-y-1">
             {view.openQuestions.map((item) => (
@@ -385,15 +418,18 @@ function QuestionAnswer({ id, view }: { id: string; view: WorkPlanView | null })
     );
   }
   if (id === 'ready_today') {
+    const blocked = new Map((view.starts?.unmatched ?? []).map((item) => [item.taskId, item.reason]));
+    const startable = view.claimable.filter((item) => !blocked.has(item.id));
+    const held = view.claimable.filter((item) => blocked.has(item.id));
     return (
       <div className="mt-3 space-y-3 text-sm">
         <div>
           <h3 className="text-xs uppercase tracking-wide text-[var(--cx-ink-faint)]">此刻可领</h3>
-          {view.claimable.length === 0 ? (
+          {startable.length === 0 ? (
             <p className="mt-1 text-[var(--cx-ink-dim)]">没有可领取的任务。</p>
           ) : (
             <ul className="mt-1 space-y-1">
-              {view.claimable.map((item) => (
+              {startable.map((item) => (
                 <li key={item.id}>
                   {item.id} · {item.deliverable}
                 </li>
@@ -404,18 +440,27 @@ function QuestionAnswer({ id, view }: { id: string; view: WorkPlanView | null })
         <div>
           <h3 className="text-xs uppercase tracking-wide text-[var(--cx-ink-faint)]">在等谁</h3>
           <ul className="mt-1 space-y-1">
+            {held.map((item) => (
+              <li key={item.id}>
+                {item.id} · {item.deliverable} · {blocked.get(item.id)}
+              </li>
+            ))}
             {view.waiting
               .filter((item) => item.waitingOn.length > 0 || item.status !== 'ready')
-              .map((item) => (
-                <li key={item.id}>
-                  {item.id} · {item.status}
-                  {item.waitingOn.length > 0 ? ` · 等待 ${item.waitingOn.join('、')}` : ''}
-                  {item.holder ? ` · 持有 ${item.holder}` : ''}
-                  {item.attemptId
-                    ? ` · 尝试 ${item.attemptId} ${view.attempts.some((a) => a.id === item.attemptId && a.run) ? '已绑定工程运行' : '尚未绑定工程运行'}`
-                    : ''}
-                </li>
-              ))}
+              .map((item) => {
+                const closeBlock = closeBlockDetail(item);
+                return (
+                  <li key={item.id}>
+                    {item.id} · {statusLabel(item.status)}
+                    {closeBlock ? ` · ${closeBlock}` : ''}
+                    {item.waitingOn.length > 0 ? ` · 等待 ${item.waitingOn.join('、')}` : ''}
+                    {item.holder ? ` · 持有 ${item.holder}` : ''}
+                    {item.attemptId
+                      ? ` · 尝试 ${item.attemptId} ${view.attempts.some((a) => a.id === item.attemptId && a.run) ? '已绑定工程运行' : '尚未绑定工程运行'}`
+                      : ''}
+                  </li>
+                );
+              })}
           </ul>
         </div>
       </div>

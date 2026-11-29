@@ -136,7 +136,7 @@
 .dispatch-stage canvas {
   display: block;
   width: 100%;
-  height: clamp(340px, 48vw, 570px);
+  height: clamp(480px, 62vh, 760px);
   touch-action: none;
   background: radial-gradient(at 30% 30%, #12313e, #091724);
 }

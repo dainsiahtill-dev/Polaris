@@ -111,6 +111,7 @@ class WorkVerdictRequest(BaseModel):
     findings: tuple[WorkFindingItem, ...] = ()
     located_task_ids: tuple[str, ...] = ()
     reviewed_candidate_sha256: str | None = None
+    research_outcome: Literal["falsified"] | None = None
 
 
 class WorkReconcileRequest(BaseModel):
@@ -120,6 +121,11 @@ class WorkReconcileRequest(BaseModel):
 
 
 class WorkReopenRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    workspace: str = Field(min_length=1)
+
+
+class WorkReviseRequest(BaseModel):
     model_config = {"extra": "forbid"}
     workspace: str = Field(min_length=1)
 
@@ -147,6 +153,22 @@ class WorkIndependentQARequest(BaseModel):
     model_config = {"extra": "forbid"}
     workspace: str = Field(min_length=1)
     session_id: str = Field(min_length=1)
+
+
+
+class WorkAdoptionRequest(BaseModel):
+    """Host-derived adoption. Client artifact paths and parent profiles are rejected."""
+
+    model_config = {"extra": "forbid"}
+    workspace: str = Field(min_length=1)
+
+
+class WorkKnownVersionRequest(BaseModel):
+    """Retry one recorded conflict by naming the retained file version. The host still chooses the destination."""
+
+    model_config = {"extra": "forbid"}
+    workspace: str = Field(min_length=1)
+    known_version: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 def _bound(request: Request, body_workspace: str | None = None) -> tuple[EngineeringRunService, Settings, Path]:
@@ -370,6 +392,7 @@ async def _work_plan_command(
     | WorkVerdictRequest
     | WorkReconcileRequest
     | WorkReopenRequest
+    | WorkReviseRequest
     | WorkIndependentQARequest,
     select: Callable[[EngineeringRunService], Callable[..., dict[str, Any]]],
     **identity: str,
@@ -492,6 +515,143 @@ async def post_observe_worker(
     return await _work_worker_response(request, payload.workspace, plan_sha256, attempt_id, payload.worker_instance, "observe")
 
 
+
+@router.post("/work-plans/{plan_sha256}/attempts/{attempt_id}/submit-worker-candidate")
+async def post_submit_worker_candidate(
+    plan_sha256: str, attempt_id: str, payload: WorkAdoptionRequest, request: Request
+) -> JSONResponse:
+    try:
+        owner, _settings, workspace = _bound(request, payload.workspace)
+        from polaris.delivery.engineering_worker_peer import (
+            fetch_worker_outputs,
+            local_worker_instance,
+            resolve_worker_peer,
+        )
+
+        parent = await asyncio.get_running_loop().run_in_executor(
+            get_concurrency_manager().get_io_pool(), local_worker_instance, workspace
+        )
+        result = await owner.adopt_worker_candidate(
+            workspace=workspace,
+            plan_sha256=plan_sha256,
+            attempt_id=attempt_id,
+            parent_instance=parent,
+            resolve_peer=resolve_worker_peer,
+            fetch_outputs=fetch_worker_outputs,
+        )
+        return JSONResponse(result)
+    except (KeyError, OSError, ValueError, RuntimeError, PermissionError) as error:
+        raise _error(error) from error
+
+
+@router.post("/work-plans/{plan_sha256}/attempts/{attempt_id}/integrate")
+async def post_integrate_worker_candidates(
+    plan_sha256: str, attempt_id: str, payload: WorkAdoptionRequest, request: Request
+) -> JSONResponse:
+    try:
+        owner, settings, workspace = _bound(request, payload.workspace)
+        destination = settings.server.engineering_integration_destination
+        if not destination:
+            raise ValueError("host integration destination is not configured")
+        from polaris.delivery.engineering_worker_peer import (
+            fetch_worker_outputs,
+            local_worker_instance,
+            resolve_worker_peer,
+        )
+
+        parent = await asyncio.get_running_loop().run_in_executor(
+            get_concurrency_manager().get_io_pool(), local_worker_instance, workspace
+        )
+        scope = resolve_engineering_profile(
+            settings, workspace, settings.server.engineering_default_permission_profile_id
+        )
+        result = await owner.integrate_adopted_workers(
+            workspace=workspace,
+            plan_sha256=plan_sha256,
+            attempt_id=attempt_id,
+            parent_instance=parent,
+            destination=destination,
+            scope=scope,
+            limits=engineering_limits(settings),
+            resolve_peer=resolve_worker_peer,
+            fetch_outputs=fetch_worker_outputs,
+        )
+        return JSONResponse(result)
+    except (KeyError, OSError, ValueError, RuntimeError, PermissionError) as error:
+        raise _error(error) from error
+
+
+@router.post("/work-plans/{plan_sha256}/attempts/{attempt_id}/integrate-known-version")
+async def post_retry_known_integration(
+    plan_sha256: str, attempt_id: str, payload: WorkKnownVersionRequest, request: Request
+) -> JSONResponse:
+    try:
+        owner, settings, workspace = _bound(request, payload.workspace)
+        destination = settings.server.engineering_integration_destination
+        if not destination:
+            raise ValueError("host integration destination is not configured")
+        from polaris.delivery.engineering_worker_peer import (
+            fetch_worker_outputs,
+            local_worker_instance,
+            resolve_worker_peer,
+        )
+
+        parent = await asyncio.get_running_loop().run_in_executor(
+            get_concurrency_manager().get_io_pool(), local_worker_instance, workspace
+        )
+        scope = resolve_engineering_profile(
+            settings, workspace, settings.server.engineering_default_permission_profile_id
+        )
+        result = await owner.retry_known_integration(
+            workspace=workspace,
+            plan_sha256=plan_sha256,
+            attempt_id=attempt_id,
+            parent_instance=parent,
+            destination=destination,
+            scope=scope,
+            limits=engineering_limits(settings),
+            resolve_peer=resolve_worker_peer,
+            fetch_outputs=fetch_worker_outputs,
+            known_version=payload.known_version,
+        )
+        return JSONResponse(result)
+    except (KeyError, OSError, ValueError, RuntimeError, PermissionError) as error:
+        raise _error(error) from error
+
+
+@router.get("/runs/{session_id}/worker-artifacts")
+async def get_worker_artifacts(
+    session_id: str,
+    request: Request,
+    workspace: str,
+    parent_instance: str,
+    verification_seq: int,
+    checkpoint_sha256: str,
+    include_contents: bool = False,
+) -> JSONResponse:
+    try:
+        owner, _settings, bound = _bound(request, workspace)
+        from polaris.delivery.engineering_worker_peer import local_worker_instance
+
+        local = await asyncio.get_running_loop().run_in_executor(
+            get_concurrency_manager().get_io_pool(), local_worker_instance, bound
+        )
+        result = await asyncio.get_running_loop().run_in_executor(
+            get_concurrency_manager().get_io_pool(),
+            lambda: owner.export_worker_artifacts(
+                workspace=bound,
+                session_id=session_id,
+                local_instance=local,
+                parent_instance=parent_instance,
+                verification_seq=verification_seq,
+                checkpoint_sha256=checkpoint_sha256,
+                include_contents=include_contents,
+            ),
+        )
+        return JSONResponse(result)
+    except (KeyError, OSError, ValueError, RuntimeError, PermissionError) as error:
+        raise _error(error) from error
+
 @router.post("/runs/accept-worker")
 async def post_accept_worker(payload: WorkWorkerAcceptRequest, request: Request) -> JSONResponse:
     return await _work_worker_response(request, payload.workspace, payload.plan_sha256, payload.attempt_id, payload.parent_instance, "accept")
@@ -510,12 +670,42 @@ async def get_independent_qa_request(plan_sha256: str, attempt_id: str, request:
         raise _error(error) from error
 
 
+@router.post("/work-plans/{plan_sha256}/attempts/{attempt_id}/review-integrated")
+async def post_review_integrated_candidate(
+    plan_sha256: str, attempt_id: str, payload: WorkAdoptionRequest, request: Request
+) -> JSONResponse:
+    try:
+        owner, settings, workspace = _bound(request, payload.workspace)
+        scope = resolve_engineering_profile(
+            settings, workspace, settings.server.engineering_default_permission_profile_id
+        )
+        result = await owner.review_integrated_candidate(
+            workspace=workspace,
+            plan_sha256=plan_sha256,
+            attempt_id=attempt_id,
+            scope=scope,
+            limits=engineering_limits(settings),
+        )
+        return JSONResponse(result)
+    except (KeyError, OSError, ValueError, RuntimeError, PermissionError) as error:
+        raise _error(error) from error
+
+
 @router.post("/work-plans/{plan_sha256}/attempts/{attempt_id}/independent-qa")
 async def post_independent_work_qa(
     plan_sha256: str, attempt_id: str, payload: WorkIndependentQARequest, request: Request
 ) -> JSONResponse:
     return await _work_plan_command(
         request, payload, lambda owner: owner.bind_work_plan_qa, plan_sha256=plan_sha256, attempt_id=attempt_id
+    )
+
+
+@router.post("/work-plans/{plan_sha256}/tasks/{task_id}/revise")
+async def post_work_revise(
+    plan_sha256: str, task_id: str, payload: WorkReviseRequest, request: Request
+) -> JSONResponse:
+    return await _work_plan_command(
+        request, payload, lambda owner: owner.revise_accepted_task, plan_sha256=plan_sha256, task_id=task_id
     )
 
 

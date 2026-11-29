@@ -7,6 +7,7 @@ from polaris.cells.roles.runtime.internal.engineering_context_budget import (
     _DEFAULT_FOLD_WINDOW,
     _MIN_FOLD_WINDOW,
     context_fold_window,
+    fold_window_for_run,
 )
 from polaris.cells.roles.runtime.public.contracts.engineering_run import RunLimits
 
@@ -59,3 +60,85 @@ def test_fold_window_never_drops_below_floor(monkeypatch: pytest.MonkeyPatch) ->
         )
         == _MIN_FOLD_WINDOW
     )
+
+
+def _pressured(now: float) -> RunLimits:
+    return RunLimits(now + 60.0, 1_000_000, 64_000)
+
+
+def test_lower_acceptance_blocks_shorter_context_promotion() -> None:
+    now = time.time()
+    events = [
+        {
+            "kind": "context_strategy_compared",
+            "role": "host",
+            "payload": {
+                "strategy": "shorter_context",
+                "baseline_acceptance": 0.8,
+                "shorter_acceptance": 0.4,
+            },
+        }
+    ]
+    assert (
+        fold_window_for_run(
+            events,
+            limits=_pressured(now),
+            created_at=now - 3540.0,
+            current_tokens=95_000,
+            context_window_tokens=100_000,
+        )
+        == _DEFAULT_FOLD_WINDOW
+    )
+
+
+def test_director_comparison_cannot_block_or_force_shorter_context() -> None:
+    now = time.time()
+    forged = [
+        {
+            "kind": "context_strategy_compared",
+            "role": "director",
+            "payload": {
+                "strategy": "shorter_context",
+                "baseline_acceptance": 0.9,
+                "shorter_acceptance": 0.1,
+            },
+        }
+    ]
+    assert fold_window_for_run(
+        forged,
+        limits=_pressured(now),
+        created_at=now - 3540.0,
+        current_tokens=95_000,
+        context_window_tokens=100_000,
+    ) == max(_MIN_FOLD_WINDOW, _DEFAULT_FOLD_WINDOW - 4)
+
+
+def test_recovered_acceptance_allows_pressure_narrowing_again() -> None:
+    now = time.time()
+    events = [
+        {
+            "kind": "context_strategy_compared",
+            "role": "host",
+            "payload": {
+                "strategy": "shorter_context",
+                "baseline_acceptance": 0.8,
+                "shorter_acceptance": 0.4,
+            },
+        },
+        {
+            "kind": "context_strategy_compared",
+            "role": "host",
+            "payload": {
+                "strategy": "shorter_context",
+                "baseline_acceptance": 0.8,
+                "shorter_acceptance": 0.8,
+            },
+        },
+    ]
+    assert fold_window_for_run(
+        events,
+        limits=_pressured(now),
+        created_at=now - 3540.0,
+        current_tokens=95_000,
+        context_window_tokens=100_000,
+    ) == max(_MIN_FOLD_WINDOW, _DEFAULT_FOLD_WINDOW - 4)

@@ -165,6 +165,13 @@ async def dispatch_ready(
             continue
         await act(tasks[attempt["task_id"]], grant, attempt["attempt_id"], observe=bool(attempt.get("worker")), claim=False)
 
+    starts = view.get("starts") if isinstance(view.get("starts"), dict) else {}
+    confirmed = starts.get("confirmed")
+    paired = {
+        str(item.get("task_id")): str(item.get("worker_instance"))
+        for item in (starts.get("pairs") or [])
+        if type(confirmed) is int and isinstance(item, dict) and item.get("task_id") and item.get("worker_instance")
+    }
     active = [task for task in tasks.values() if task["status"] in {"claimed", "submitted", "unknown"}]
     for task in ready:
         if counts["observations"] + counts["commands"] >= _BATCH_LIMIT or (limits.deadline is not None and time.time() >= limits.deadline):
@@ -174,12 +181,14 @@ async def dispatch_ready(
             set(task["exclusive_resources"]).intersection(other["exclusive_resources"]) for other in active):
             record(task["id"], "skipped", "dependency_or_write_boundary")
             continue
-        fits = sorted((g for g in grants if g.worker_instance not in used and _allowed(task, g)),
-                      key=lambda g: (len(g.capabilities), g.worker_instance))
-        if not fits:
-            record(task["id"], "skipped", "no_matching_idle_delegated_worker")
+        worker = paired.get(task["id"])
+        grant = by_worker.get(worker) if worker and worker not in used else None
+        if type(confirmed) is not int:
+            record(task["id"], "skipped", "start_not_confirmed")
             continue
-        grant = fits[0]
+        if grant is None or not _allowed(task, grant):
+            record(task["id"], "skipped", "no_confirmed_start_pair")
+            continue
         used.add(grant.worker_instance)
         attempt = _attempt_key(plan_sha256, task["id"], generations[task["id"]])
         await act(task, grant, attempt, observe=False, claim=True)

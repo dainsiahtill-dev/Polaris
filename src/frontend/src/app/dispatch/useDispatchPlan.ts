@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useConnectionState, useMessageHandler, useTransportActions } from '@/runtime/transport';
 import { normalizeRuntimeWorkspacePath } from '@/app/hooks/_runtimeEventFilter';
 import { getWorkPlan } from '@/services/engineeringRunService';
+import { DISCONNECT_START_SOURCE, concealConfirmedStarts } from './quota';
+import { concealDispatchable } from './quota';
 import { parseCapacity, parseWorkPlanView, type PlanVersion, type WorkPlanView } from './workPlan';
 
 export const WORK_PLAN_CHANNEL = 'status.work_plan';
@@ -74,6 +76,13 @@ async function expandPlan(body: Record<string, unknown>): Promise<unknown> {
   }
 }
 
+
+const DISCONNECT_DISPATCHABLE = '连接中断，不能确认可派数';
+
+function unknownDispatchable(capacity: NonNullable<WorkPlanView['capacity']>): NonNullable<WorkPlanView['capacity']> {
+  return concealDispatchable(capacity, DISCONNECT_DISPATCHABLE);
+}
+
 export function useDispatchPlan(workspace: string, key?: string) {
   const connection = useConnectionState();
   const { subscribeChannels } = useTransportActions();
@@ -111,7 +120,18 @@ export function useDispatchPlan(workspace: string, key?: string) {
     disconnect.current = () => {
       confirmed = false;
       confirmedPool = false;
-      change((old) => ({ ...old, acknowledged: false, capacityAcknowledged: false }));
+      change((old) => ({
+        ...old,
+        acknowledged: false,
+        capacityAcknowledged: false,
+        view: old.view
+          ? {
+              ...old.view,
+              ...(old.view.capacity ? { capacity: unknownDispatchable(old.view.capacity) } : {}),
+              starts: concealConfirmedStarts(old.view.starts, DISCONNECT_START_SOURCE),
+            }
+          : old.view,
+      }));
     };
     function accept(view: WorkPlanView, source: 'snapshot' | 'push', demand: number) {
       change((old) => {
@@ -141,6 +161,7 @@ export function useDispatchPlan(workspace: string, key?: string) {
             plans: versions,
             catalogRevision,
             capacity: capacity?.scope === 'host_shared_pool' ? capacity : null,
+            starts: null,
             revision: null,
             planSha256: null,
             requestKey: null,
@@ -160,6 +181,7 @@ export function useDispatchPlan(workspace: string, key?: string) {
             planning: { source: 'unattested', roles: [] },
             goal: null,
             materials: [],
+            reverse: null,
             openTasks: [],
             openQuestions: [],
             marginalMode: 'select_version',

@@ -453,7 +453,8 @@ export class DispatchRenderer {
       const p = this.projected(point(n)),
         sel = n.id === data.selected;
       const name = Array.from(n.title).slice(0, 20).join('') + (Array.from(n.title).length > 20 ? '…' : '');
-      const title = n.slots ? name + ' · 可派 ' + n.slots.available + '/' + n.slots.limit : name;
+      const quotaLabel = n.slots?.kind === 'upper_bound' ? '本地上界' : '可派';
+      const title = n.slots ? name + ' · ' + quotaLabel + ' ' + n.slots.available + '/' + n.slots.limit : name;
       c.font = (sel ? '600 14px' : '12px') + ' system-ui';
       const bw = c.measureText(title).width + 10,
         bh = sel ? 34 : 20;

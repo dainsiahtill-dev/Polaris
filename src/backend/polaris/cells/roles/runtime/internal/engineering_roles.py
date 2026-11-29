@@ -237,6 +237,41 @@ def role_scope(role: str, scope: PermissionScope) -> PermissionScope:
         verification_fixture_sha256=scope.verification_fixture_sha256,
     )
 
+_QA_TOOLS = _READ_TOOLS | frozenset({"report_review", "execute_command", "browser_observe"})
+
+
+def role_execution_binding(role: str, scope: PermissionScope, limits: Any, *, frame_seq: int) -> dict[str, Any]:
+    """Record the authority and budget actually handed to one role frame."""
+    return {
+        "role": role,
+        "frame_seq": frame_seq,
+        "enabled_tools": sorted(scope.enabled_tools),
+        "write_roots": [str(root) for root in scope.write_roots],
+        "network_allowed": scope.network_allowed,
+        "deadline": limits.deadline,
+        "max_output_bytes": limits.max_output_bytes,
+        "max_tool_output_bytes": limits.max_tool_output_bytes,
+    }
+
+
+def qa_execution_authorized(payload: Mapping[str, Any]) -> bool:
+    """QA approval may cite only a recorded read-only frame grant."""
+    if payload.get("role") != "qa":
+        return False
+    tools = payload.get("enabled_tools")
+    if not isinstance(tools, list) or any(tool not in _QA_TOOLS for tool in tools):
+        return False
+    if payload.get("write_roots") not in ([], ()):
+        return False
+    if payload.get("network_allowed") is not False:
+        return False
+    if not isinstance(payload.get("max_output_bytes"), int) or payload["max_output_bytes"] <= 0:
+        return False
+    if not isinstance(payload.get("max_tool_output_bytes"), int) or payload["max_tool_output_bytes"] <= 0:
+        return False
+    deadline = payload.get("deadline")
+    return deadline is None or isinstance(deadline, (int, float))
+
 
 def register_consult_tool() -> None:
     """Register ordinary metadata with the existing context-local spec owner."""

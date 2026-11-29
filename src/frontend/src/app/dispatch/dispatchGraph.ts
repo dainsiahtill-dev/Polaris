@@ -27,6 +27,7 @@ export type ObjectKind =
   | 'agent'
   | 'attempt'
   | 'pool'
+  | 'constraint'
   | 'candidate'
   | 'review'
   | 'event'
@@ -52,7 +53,7 @@ export interface GraphNode {
   status: string;
   facts: [string, string][];
   run?: DispatchIdentity;
-  slots?: { limit: number; available: number };
+  slots?: { limit: number; available: number; kind: 'dispatchable' | 'upper_bound' };
   observedAt?: number;
 }
 export interface GraphEdge {
@@ -77,6 +78,8 @@ const STATUS: Record<string, string> = {
   accepted: '已闭合',
   rejected: '已退回',
   returned: '返工待领',
+  recheck: '待复核',
+  falsified: '假设已证伪',
   unknown: '待核对',
   release_unknown: '释放待核对',
   cancelled: '已取消',
@@ -100,7 +103,44 @@ export function taskDisplayStatus(task: PublishedTask, running: ReadonlySet<stri
     ? '执行中'
     : statusLabel(task.status);
 }
+const CLOSE_BLOCK_LABELS: Record<string, string> = {
+  insufficient_evidence: '占位声明不能关闭产品',
+  version_mismatch: '旧候选不能关闭产品',
+  stale_upstream: '上游版本已变，不能关闭',
+  rejected: '已退回，尚未重开',
+  located: '集成失败已定位',
+  falsified: '假设已证伪',
+  recheck: '上游换版待复核',
+};
+export function closeBlockDetail(
+  task: Pick<PublishedTask, 'status' | 'failureReason'> | undefined,
+): string | null {
+  if (!task || task.status !== 'rejected') return null;
+  if (!task.failureReason) return '已退回，尚未重开';
+  return CLOSE_BLOCK_LABELS[task.failureReason] ?? task.failureReason;
+}
 const idOf = (kind: ObjectKind, id: string) => kind + ':' + encodeURIComponent(id);
+function stateLane(display: string): {
+  key: string;
+  title: string;
+  relation: RelationKind;
+  label: string;
+  actor?: string;
+} | null {
+  if (display === '待领取' || display === '返工待领') {
+    return { key: 'claimable', title: '待领取', relation: 'execution', label: '等待领取' };
+  }
+  if (display === '执行中' || display === '已领取') {
+    return { key: 'executing', title: '执行中', relation: 'execution', label: '正在执行', actor: '正在执行' };
+  }
+  if (display === '待审核') {
+    return { key: 'review-lane', title: '待审核', relation: 'review', label: '等待审核', actor: '提交待审' };
+  }
+  if (display === '已闭合') {
+    return { key: 'closed', title: '已闭合', relation: 'review', label: '已经闭合' };
+  }
+  return null;
+}
 const numberOrUnknown = (v: number | null | undefined) => (v == null ? '未知' : String(v));
 
 /** Older snapshots only identified open work and unmet dependencies. Preserve that scope. */
@@ -239,6 +279,7 @@ export function buildDispatchGraph(
         link(prereq.id, idOf('task', t.id), 'dependency', '前置任务');
       }
     if (view.acceptanceTaskId && (!selectedTask || selectedTask.id === view.acceptanceTaskId)) {
+      const closeBlock = closeBlockDetail(tasks.find((t) => t.id === view.acceptanceTaskId));
       const review = node(
         'review',
         view.acceptanceTaskId,
@@ -252,6 +293,7 @@ export function buildDispatchGraph(
           ['负责人', view.acceptanceOwner || '未知'],
           ['计划任务', statusLabel(view.acceptanceStatus || '未知')],
           ['裁决来源', view.independentQA?.source || '未知'],
+          ...(closeBlock ? [['关闭受阻', closeBlock] as [string, string]] : []),
           ...view.criteria.map((c) => [c.id, c.statement] as [string, string]),
         ],
       );
@@ -266,7 +308,20 @@ export function buildDispatchGraph(
         ]);
         link(c.id, review.id, 'review', '受审版本');
       }
-      link(review.id, p.id, 'review', view.productOutcome === 'accepted' ? '交付已接受' : '交付判定');
+      link(
+        review.id,
+        p.id,
+        'review',
+        view.productOutcome === 'accepted' ? '交付已接受' : (closeBlock ?? '交付判定'),
+      );
+    }
+  }
+  if (scene === 'overview' || scene === 'task') {
+    for (const t of tasks) {
+      const lane = stateLane(taskDisplayStatus(t, running));
+      if (!lane) continue;
+      const state = node('state', lane.key, lane.title, lane.title, [['任务状态', lane.title]]);
+      link(idOf('task', t.id), state.id, lane.relation, lane.label);
     }
   }
   if (scene === 'plan') return result();
@@ -283,12 +338,46 @@ export function buildDispatchGraph(
         ['已占用', numberOrUnknown(p.occupied)],
         ['待核对占用', numberOrUnknown(p.unknownHolds)],
         ['宿主上限', numberOrUnknown(p.limit)],
+        ['账户上限', numberOrUnknown(p.subscriptionLimit)],
         ['上次领取的上限', numberOrUnknown(p.limitAtClaim)],
         ['当时订阅余量', numberOrUnknown(p.remainderAtClaim)],
+        ['本地上界', numberOrUnknown(p.localUpperBound)],
         ['当前可派', numberOrUnknown(shared ? p.dispatchable : null)],
+        ...(shared ? [['其他实例占用', numberOrUnknown(p.externalHolds)] as [string, string]] : []),
+        ...(p.disabled
+          ? [['状态', '停用'] as [string, string]]
+          : p.rateLimited
+            ? [['状态', '限流'] as [string, string]]
+            : []),
+        ...(shared && p.dispatchableSource
+          ? [['可派来源', p.dispatchableSource] as [string, string]]
+          : []),
       ]);
-      if (shared && p.limit != null && p.limit > 0 && p.dispatchable != null && p.dispatchable <= p.limit) {
-        pool.slots = { limit: p.limit, available: p.dispatchable };
+      if ((scene === 'overview' || scene === 'capacity') && shared) {
+        const known = p.dispatchable != null;
+        const idle = node(
+          'state',
+          'idle/' + p.id,
+          '闲置可派',
+          known ? (p.dispatchable! > 0 ? '有余量' : '没有余量') : '未知',
+          [
+            ['当前可派', known ? String(p.dispatchable) : '未知'],
+            ['可派来源', p.dispatchableSource || (known ? '未知' : '账户余量未确认')],
+          ],
+        );
+        link(
+          pool.id,
+          idle.id,
+          'quota',
+          known ? (p.dispatchable! > 0 ? '闲置可派' : '没有可派余量') : '闲置可派未知',
+        );
+      }
+      if (shared && p.limit != null && p.limit > 0) {
+        if (p.dispatchable != null && p.dispatchable <= p.limit) {
+          pool.slots = { limit: p.limit, available: p.dispatchable, kind: 'dispatchable' };
+        } else if (p.localUpperBound != null && p.localUpperBound <= p.limit) {
+          pool.slots = { limit: p.limit, available: p.localUpperBound, kind: 'upper_bound' };
+        }
       }
     }
   if (scene === 'capacity') {
@@ -303,12 +392,63 @@ export function buildDispatchGraph(
         ['平台上限', numberOrUnknown(c?.platformLimit)],
         ['已预留', numberOrUnknown(c?.reserved)],
         ['已占用', numberOrUnknown(c?.occupied)],
+        ['本地上界', numberOrUnknown(c?.localUpperBound)],
         ['当前可派', numberOrUnknown(c?.dispatchable)],
+        ['确认开工', numberOrUnknown(view.starts?.confirmed)],
+        ['本地开工上界', numberOrUnknown(view.starts?.localUpperBound)],
+        ['空闲执行者', numberOrUnknown(view.starts?.idleWorkers)],
       ],
     );
+    const startSource = view.starts?.unknown.find((item) => item.field === 'confirmed')?.source;
+    if (view.starts?.confirmed == null && startSource) summary.facts.push(['开工来源', startSource]);
     for (const p of pools) link(summary.id, idOf('pool', p.id), 'quota', '观测范围');
+    for (const item of c?.subjects ?? []) {
+      const held = node(
+        'constraint',
+        item.kind + ':' + item.id,
+        item.id,
+        item.kind === 'model' ? '模型约束' : '角色约束',
+        [
+          ['当前可派', numberOrUnknown(item.dispatchable)],
+          ...(item.disabled ? [['状态', '停用'] as [string, string]] : item.rateLimited ? [['状态', '限流'] as [string, string]] : []),
+          ...(item.dispatchableSource ? [['可派来源', item.dispatchableSource] as [string, string]] : []),
+          ...(item.source ? [['来源', item.source] as [string, string]] : []),
+        ],
+      );
+      link(summary.id, held.id, 'quota', '新增开工约束');
+    }
   }
   const byTask = new Map(tasks.map((t) => [t.id, t]));
+  const starts = view.starts;
+  if (starts && ['overview', 'capacity', 'task', 'agents'].includes(scene)) {
+    for (const item of starts.unmatched) {
+      if (selectedTask && item.taskId !== selectedTask.id) continue;
+      const existing = nodes.get(idOf('task', item.taskId));
+      if (existing && !existing.facts.some((fact) => fact[0] === '未开工'))
+        existing.facts.push(['未开工', item.reason]);
+    }
+    if (starts.confirmed != null) {
+      for (const pair of starts.pairs) {
+        if (selectedTask && pair.taskId !== selectedTask.id) continue;
+        const known = byTask.get(pair.taskId);
+        const task = node(
+          'task',
+          pair.taskId,
+          known?.deliverable || pair.taskId,
+          known ? taskDisplayStatus(known, running) : '确认可开工',
+        );
+        const worker = node('agent', 'start/' + pair.workerInstance, pair.workerInstance, '确认可开工', [
+          ['配额池', pair.poolId],
+          ['任务', pair.taskId],
+        ]);
+        link(task.id, worker.id, 'execution', '确认开工');
+        if (showPools) {
+          if (!nodes.has(idOf('pool', pair.poolId))) node('pool', pair.poolId, pair.poolId, '确认名额');
+          link(worker.id, idOf('pool', pair.poolId), 'quota', '占用确认名额');
+        }
+      }
+    }
+  }
   for (const a of view.attempts) {
     if (
       (selectedTask && a.taskId !== selectedTask.id) ||
@@ -321,6 +461,16 @@ export function buildDispatchGraph(
       ['配额池', a.poolId],
       ['子运行', a.runStatus ? statusLabel(a.runStatus) : '未知'],
       ['裁决来源', a.verdictSource ?? '未知'],
+      ...(a.conflictPath ? [['不兼容路径', a.conflictPath] as [string, string]] : []),
+      ...(a.retainedVersion ? [['可选用版本', a.retainedVersion] as [string, string]] : []),
+      ...(a.consumedUpstream == null
+        ? [['上游结论', '领取时未记录'] as [string, string]]
+        : a.consumedUpstream.map(
+            (item): [string, string] => [
+              '上游 ' + item.id,
+              statusLabel(item.status) + (item.candidate ? ' · ' + item.candidate.slice(0, 8) : ' · 无候选'),
+            ],
+          )),
     ]);
     if (scene !== 'events') {
       const agent = node(
@@ -338,6 +488,9 @@ export function buildDispatchGraph(
       );
       if (a.run) agent.run = a.run;
       link(agent.id, item.id, 'execution', '承担尝试');
+      if (a.retainedVersion && a.conflictPath) {
+        link(item.id, idOf('task', a.taskId), 'review', '可选用已知版本');
+      }
       if (showPools) {
         const pool = node('pool', a.poolId, a.poolId, '仅有尝试记录', [['当前可派', '未知']]);
         if (a.leaseState && a.capacityScope === 'host_shared_pool') {
@@ -369,26 +522,83 @@ export function buildDispatchGraph(
       }
     }
     if (scene === 'events') {
-      let previous = item.id;
       a.transitions.forEach((change, index) => {
-        const ev = node('event', JSON.stringify([a.id, index]), change.kind, statusLabel(change.status), [
+        const beforeKnown = Boolean(change.from);
+        const beforeLabel = beforeKnown ? statusLabel(change.from!) : '变化前未记录';
+        const afterLabel = statusLabel(change.status);
+        const before = node(
+          'state',
+          JSON.stringify([a.id, index, 'before']),
+          beforeLabel,
+          beforeKnown ? beforeLabel : '未知',
+          [
+            ['尝试', a.id],
+            ['变化前', beforeKnown ? beforeLabel : '未记录'],
+          ],
+        );
+        const ev = node('event', JSON.stringify([a.id, index]), change.kind, afterLabel, [
           ['观测时间', new Date(change.at * 1000).toISOString()],
           ['尝试', a.id],
           ['任务', a.taskId],
-          ['状态', statusLabel(change.status)],
+          ['变化前', beforeKnown ? beforeLabel : '未记录'],
+          ['变化后', afterLabel],
         ]);
         ev.observedAt = change.at;
-        link(previous, ev.id, 'change', index ? '下一次观测' : '记录变化');
-        const state = node(
-          'state',
-          JSON.stringify([a.id, index]),
-          statusLabel(change.status),
-          statusLabel(change.status),
-          [['尝试', a.id]],
-        );
-        link(ev.id, state.id, 'change', '到达状态');
-        previous = state.id;
+        const after = node('state', JSON.stringify([a.id, index, 'after']), afterLabel, afterLabel, [
+          ['尝试', a.id],
+          ['变化后', afterLabel],
+        ]);
+        link(before.id, ev.id, 'change', '变化前');
+        link(ev.id, after.id, 'change', '变化后');
+        link(item.id, ev.id, 'change', '记录变化');
+        if (change.taskStatus) {
+          const taskBeforeKnown = Boolean(change.taskFrom);
+          const taskBeforeLabel = taskBeforeKnown ? statusLabel(change.taskFrom!) : '任务变化前未记录';
+          const taskAfterLabel = statusLabel(change.taskStatus);
+          const taskBefore = node(
+            'state',
+            JSON.stringify([a.id, index, 'task-before']),
+            taskBeforeLabel,
+            taskBeforeKnown ? taskBeforeLabel : '未知',
+            [
+              ['任务', a.taskId],
+              ['变化前', taskBeforeKnown ? taskBeforeLabel : '未记录'],
+            ],
+          );
+          const taskAfter = node(
+            'state',
+            JSON.stringify([a.id, index, 'task-after']),
+            taskAfterLabel,
+            taskAfterLabel,
+            [
+              ['任务', a.taskId],
+              ['变化后', taskAfterLabel],
+            ],
+          );
+          link(taskBefore.id, ev.id, 'change', '任务变化前');
+          link(ev.id, taskAfter.id, 'change', '任务变化后');
+          ev.facts.push(
+            ['任务变化前', taskBeforeKnown ? taskBeforeLabel : '未记录'],
+            ['任务变化后', taskAfterLabel],
+          );
+        }
+        for (const taskId of change.recheckedTasks) {
+          const marked = node('task', taskId, taskId, '待复核', [
+            ['任务', taskId],
+            ['变化后', '待复核'],
+          ]);
+          link(ev.id, marked.id, 'change', '标为待复核');
+        }
       });
+    }
+  }
+  if (scene === 'overview' || scene === 'task') {
+    for (const t of tasks) {
+      const lane = stateLane(taskDisplayStatus(t, running));
+      if (!lane?.actor || !t.holder || !t.attemptId) continue;
+      const attempt = view.attempts.find((item) => item.id === t.attemptId);
+      const actor = nodes.get(idOf('agent', attempt?.run ? 'worker/' + attempt.id : t.holder));
+      if (actor) link(actor.id, idOf('task', t.id), 'execution', lane.actor);
     }
   }
   return result();

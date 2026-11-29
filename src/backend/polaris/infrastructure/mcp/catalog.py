@@ -10,7 +10,7 @@ server 工具惰性拉取并缓存；server 不可用即报错（fail-closed）�
 from __future__ import annotations
 
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -64,19 +64,30 @@ class McpToolCatalog:
                 self._clients[name] = client
             return client
 
-    def refresh(self) -> McpToolCatalog:
-        """拉取所有 server 的工具，重建目录。不可用的 server 记进 unavailable。"""
+    def refresh(
+        self, *, open_client: Callable[[Mapping[str, Any]], McpClient] | None = None
+    ) -> McpToolCatalog:
+        """拉取所有 server 的工具，重建目录。不可用的 server 记进 unavailable。
+
+        ``open_client`` 返回已初始化的客户端时，目录不另建进程，也不接管其生命周期。
+        """
 
         entries: dict[str, CatalogEntry] = {}
         unavailable: dict[str, str] = {}
         for config in self.servers:
             name = str(config["name"])
             try:
-                client = self._client(config)
-                client.initialize()
+                if open_client is None:
+                    client = self._client(config)
+                    client.initialize()
+                else:
+                    client = open_client(config)
                 category = str(config.get("category") or DEFAULT_CATEGORY)
+                allowed = config.get("enabled_tools")
                 for tool in client.list_tools():
                     tool_name = str(tool.get("name"))
+                    if isinstance(allowed, list) and tool_name not in allowed:
+                        continue
                     entries[f"mcp__{name}__{tool_name}"] = CatalogEntry(
                         server=name,
                         name=tool_name,

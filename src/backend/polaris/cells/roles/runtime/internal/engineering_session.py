@@ -321,6 +321,7 @@ class EngineeringSessionStore:
                         else {}
                     ),
                     **({"command_cache": scope.command_cache} if scope.command_cache != "disabled" else {}),
+                    **({"host_persistence_check": command.persistence_check} if command.persistence_check else {}),
                 }
             ),
             "limits": self._json(asdict(limits)),
@@ -333,6 +334,7 @@ class EngineeringSessionStore:
             "verification_execution_policy": verification_execution_policy,
             "research_binding": self._json(research) if research is not None else None,
         }
+        self._write_host_persistence_pin(command)
         with self._transaction() as connection:
             identity_row = connection.execute("SELECT * FROM runs WHERE session_id=?", (command.session_id,)).fetchone()
             if identity_row is not None and not all(identity_row[key] == value for key, value in payload.items()):
@@ -390,6 +392,19 @@ class EngineeringSessionStore:
                 (str(self.workspace), engine_version),
             ).fetchone()
         return str(terminal["session_id"]) if terminal is not None else None
+
+    def _write_host_persistence_pin(self, command: RoleRunCommand) -> None:
+        """Host-only pin. A workspace file the model can reach is not authority."""
+        check = command.persistence_check
+        if check is None:
+            return
+        if not isinstance(check, str) or not check.strip() or "\n" in check or "\0" in check:
+            raise ValueError("persistence check must be one nonempty command line")
+        if check not in command.required_checks:
+            raise ValueError("persistence check must be a host-declared required check")
+        pin = command.workspace / ".polaris"
+        pin.mkdir(parents=True, exist_ok=True)
+        (pin / "persistence-entry").write_text(check.strip() + "\n", encoding="utf-8")
 
     def find_request(self, request_key: str) -> str | None:
         """Read the existing idempotency owner without creating another run."""
@@ -1530,6 +1545,28 @@ class EngineeringSessionStore:
             return None
         return reports[0]
 
+    def _instruction_mismatch(self, connection: sqlite3.Connection, row: Mapping[str, Any]) -> bool:
+        """True when a sent task hash exists and no longer matches stored word.
+
+        Runs written before instruction_sent stay compatible: missing deed is
+        not itself a mismatch.
+        """
+        event = connection.execute(
+            "SELECT payload FROM events WHERE session_id=? AND kind='instruction_sent' ORDER BY seq LIMIT 1",
+            (row["session_id"],),
+        ).fetchone()
+        if event is None:
+            return False
+        try:
+            payload = json.loads(event["payload"])
+        except (TypeError, json.JSONDecodeError):
+            return True
+        digest = payload.get("sha256") if isinstance(payload, dict) else None
+        if not isinstance(digest, str) or not digest:
+            return True
+        current = hashlib.sha256(str(row.get("instruction") or "").encode("utf-8")).hexdigest()
+        return digest != current
+
     def _acceptance(
         self, connection: sqlite3.Connection, row: Mapping[str, Any], *, verification_starting: bool = False
     ) -> dict[str, object]:
@@ -1639,6 +1676,13 @@ class EngineeringSessionStore:
         )
         fidelity_ok = (not required) or fidelity.status == "passed"
         accepted = row["status"] == "completed" and evidence and (not required or verdict == "approved") and fidelity_ok
+        external_effects = self._external_effects(connection, str(row["session_id"]))
+        unresolved_external = any(item["status"] == "unknown" for item in external_effects)
+        if unresolved_external:
+            accepted = False
+        instruction_mismatch = self._instruction_mismatch(connection, row)
+        if instruction_mismatch:
+            accepted = False
         # 契约（test_late_qa_verdict_cannot_promote_terminal_delivery）：run 已终态后
         # 晚到的 QA 裁决不能提升交付。门只认**真正算出交付结论**的终态
         # （project_outcome 非 NULL）；QA 中断帧写的 run_updated outcome 为 NULL，
@@ -1666,8 +1710,12 @@ class EngineeringSessionStore:
         no_valid_verdict = verdict in {"unknown", "not_run"}
         unproven = bool(required and no_valid_verdict and (evidence or ever_passed))
         outcome = (
-            "accepted"
+            "unknown"
+            if unresolved_external
+            else "accepted"
             if accepted
+            else "unknown"
+            if instruction_mismatch
             else "rejected"
             if required and verdict == "rejected"
             else "unproven"
@@ -1682,10 +1730,39 @@ class EngineeringSessionStore:
             "require_qa": required,
             "qa_verdict": verdict,
             "project_outcome": outcome,
-            "acceptance_basis": ("independent_qa" if required else "checks_only") if accepted else None,
+            "acceptance_basis": None
+            if unresolved_external
+            else ("independent_qa" if required else "checks_only")
+            if accepted
+            else None,
             "acceptance_dimensions": dimensions,
             "acceptance_fidelity_missing": list(fidelity.missing),
+            "external_effects": external_effects,
         }
+
+    def _external_effects(self, connection: sqlite3.Connection, session_id: str) -> list[dict[str, object]]:
+        """Bind external side effects to this run. An unresolved effect cannot be replayed or borrowed."""
+        rows = connection.execute(
+            "SELECT call_id, tool, status, observation FROM tool_calls "
+            "WHERE session_id=? AND (tool LIKE 'mcp__%' OR observation LIKE ?) "
+            "ORDER BY turn_seq, call_id",
+            (session_id, "%external effect unknown%"),
+        ).fetchall()
+        effects: list[dict[str, object]] = []
+        for row in rows:
+            observation = json.loads(row["observation"]) if row["observation"] else None
+            content = observation.get("content") if isinstance(observation, dict) else ""
+            unknown = row["status"] != "observed" or (isinstance(content, str) and "external effect unknown" in content)
+            effects.append(
+                {
+                    "session_id": session_id,
+                    "call_id": str(row["call_id"]),
+                    "tool": str(row["tool"]),
+                    "status": "unknown" if unknown else "observed",
+                    "replayed": False,
+                }
+            )
+        return effects
 
     def resume_run(self, session_id: str, *, expected_status: str) -> None:
         """Commit the host-admitted resume and its event together under the workspace lock."""

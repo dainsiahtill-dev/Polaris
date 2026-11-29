@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from polaris.cells.roles.runtime.internal.engineering_acceptance import (
+    bind_host_persistence_check,
     extract_goal_clauses,
 )
 from polaris.cells.roles.runtime.internal.engineering_capacity_admission import (
@@ -248,6 +249,21 @@ def is_read_only_failure(checks: tuple[ToolObservation, ...]) -> bool:
 _PLAUSIBLE_EPOCH = 946_684_800.0
 
 
+def link_role_cancellation(host: asyncio.Event) -> tuple[asyncio.Event, Callable[[], Awaitable[None]]]:
+    """Return a distinct role event that follows host cancellation."""
+    role = asyncio.Event()
+    if host.is_set():
+        role.set()
+
+    async def wait_host() -> None:
+        if role.is_set():
+            return
+        await host.wait()
+        role.set()
+
+    return role, wait_host
+
+
 class EngineeringRunService:
     """Own live handles; persistent facts belong only to EngineeringSessionStore.
 
@@ -271,6 +287,7 @@ class EngineeringRunService:
         retain_verified_candidate: bool = False,
         event_publisher: Callable[[dict[str, Any]], Awaitable[bool]] | None = None,
         capacity_admission: EngineeringCapacityAdmission | None = None,
+        host_persistence_check: str | None = None,
     ) -> None:
         self.workspace = Path(workspace).resolve(strict=True)
         if not self.workspace.is_dir():
@@ -281,12 +298,16 @@ class EngineeringRunService:
         self._event_publisher = event_publisher
         self._dispatch_ready_lock = asyncio.Lock()
         self._capacity_admission = capacity_admission
+        self._host_persistence_check = host_persistence_check
         self._publication_loop: asyncio.AbstractEventLoop | None = None
         self.bind_publication_loop()
         self._publication_tail: asyncio.Task[None] | None = None
         self._publication_error: str | None = None
         self._native_observation_error: str | None = None
-        self.store = EngineeringSessionStore(self.workspace, on_committed_events=self._committed_events)
+        self._progress_at: dict[str, float] = {}
+        self._filesystem_capability: dict[str, dict[str, Any]] = {}
+        self._run_roles: dict[str, str] = {}
+        self.store = EngineeringSessionStore(self.workspace, on_committed_events=self._note_committed)
         self._retain_verified_candidate = retain_verified_candidate
         self._routing_record = load_routing_record(routing_record_file, routing_record_sha256)
         self._counterexample_refs = pinned_counterexamples(counterexample_refs)
@@ -467,7 +488,13 @@ class EngineeringRunService:
     async def start_capacity_realtime(self) -> None:
         """Start this workspace's aggregate relay after the managed JetStream is ready."""
         self.bind_publication_loop()
-        if self._capacity_admission is not None and self._event_publisher is not None:
+        if self._capacity_admission is None:
+            return
+        try:
+            self.reconcile_crashed_reservations(workspace=self.workspace)
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.error("host capacity crash reconciliation did not finish: %s", exc)
+        if self._event_publisher is not None:
             await self._capacity_admission.start_realtime(workspace=self.workspace, publisher=self._event_publisher)
 
     def bind_publication_loop(self) -> None:
@@ -475,6 +502,17 @@ class EngineeringRunService:
         if self._event_publisher is not None and (self._publication_loop is None or self._publication_loop.is_closed()):
             with contextlib.suppress(RuntimeError):
                 self._publication_loop = asyncio.get_running_loop()
+
+    def _note_committed(self, events: tuple[dict[str, Any], ...]) -> None:
+        now = time.time()
+        for event in events:
+            session_id = event.get("session_id")
+            if not isinstance(session_id, str) or not session_id:
+                continue
+            self._progress_at[session_id] = now
+            if event.get("kind") == "filesystem_capability_asserted" and isinstance(event.get("payload"), dict):
+                self._filesystem_capability[session_id] = event["payload"]
+        self._committed_events(events)
 
     def _committed_events(self, events: tuple[dict[str, Any], ...]) -> None:
         if self._event_publisher is None:
@@ -851,20 +889,27 @@ class EngineeringRunService:
         materials: list[str],
         completion_criteria: list[dict[str, str]],
         unknowns: list[dict[str, Any]] | None = None,
+        reverse: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Compile one natural-language goal into a version and publish that version."""
         self._assert_workspace(workspace)
         from polaris.cells.roles.runtime.internal.engineering_work_plan import (
             compile_customer_goal,
             publish_work_plan,
+            reverse_project_declared,
         )
 
+        if reverse_project_declared(goal, materials) and reverse is None:
+            raise ValueError(
+                "reverse project must fix reference, input domain, comparison, tolerance and counterexamples"
+            )
         plan = compile_customer_goal(
             project=project,
             goal=goal,
             materials=materials,
             completion_criteria=completion_criteria,
             unknowns=tuple(unknowns or ()),
+            reverse=reverse,
         )
         with self.store.acquire_workspace(self.workspace):
             return self._project_work_result(publish_work_plan(self.store, request_key, plan))
@@ -943,16 +988,36 @@ class EngineeringRunService:
                 capability=capability,
                 permission=permission,
                 device=device,
-                subscription_remainder=subscription_remainder if host_limit is None else None,
-                subscription_observed=subscription_observed if host_limit is None else False,
+                subscription_remainder=subscription_remainder,
+                subscription_observed=subscription_observed,
                 host_limit=host_limit, auto_dispatch=auto,
             )
 
         with self.store.acquire_workspace(self.workspace):
             admission = self._capacity_admission
+            shared_root = os.environ.get("KERNELONE_ENGINEERING_SHARED_CAPACITY_ROOT")
+            if admission is None and shared_root:
+                raise PermissionError(
+                    "host shared capacity is configured; caller slots are not authority"
+                )
             if admission is None:
                 result = apply(pool_id, None)
             else:
+                snapshot = admission._resources().snapshot(pool_id)
+                if snapshot.disabled:
+                    from polaris.kernelone.resource.shared_capacity import CapacityDisabledError
+
+                    raise CapacityDisabledError(f"shared capacity disabled: {snapshot.pool_id}")
+                if snapshot.rate_limited:
+                    from polaris.kernelone.resource.shared_capacity import CapacityRateLimitedError
+
+                    raise CapacityRateLimitedError(f"shared capacity rate limited: {snapshot.pool_id}")
+                if delegated is not None:
+                    admission.refuse_subject(workspace=self.workspace, grant=delegated)
+                if admission.confirmed_dispatchable(workspace=self.workspace) == 0:
+                    raise ValueError("capacity exhausted")
+                if admission.confirmed_pool_dispatchable(workspace=self.workspace, pool_id=pool_id) == 0:
+                    raise ValueError("capacity exhausted")
                 observe = partial(work_attempt_status, self.store, plan_sha256=plan_sha256, attempt_id=attempt_id)
                 result = admission.claim(
                     apply,
@@ -1003,6 +1068,7 @@ class EngineeringRunService:
         findings: list[dict[str, str]] | None = None,
         located_task_ids: list[str] | None = None,
         reviewed_candidate_sha256: str | None = None,
+        research_outcome: str | None = None,
     ) -> dict[str, Any]:
         self._assert_workspace(workspace)
         from polaris.cells.roles.runtime.internal.engineering_work_plan import judge_work
@@ -1021,6 +1087,7 @@ class EngineeringRunService:
                     findings=tuple(findings or ()),
                     located_task_ids=tuple(located_task_ids or ()),
                     reviewed_candidate_sha256=reviewed_candidate_sha256,
+                    research_outcome=research_outcome,
                 )
             )
 
@@ -1058,6 +1125,69 @@ class EngineeringRunService:
                     observation=observed,
                 )
             return self._project_work_result(result)
+
+
+    def reconcile_crashed_reservations(self, *, workspace: Path) -> dict[str, Any]:
+        """Account for reservations whose claimer process is gone. Does not start a process."""
+        self._assert_workspace(workspace)
+        from polaris.cells.roles.runtime.internal.engineering_work_plan import (
+            claimer_process_alive,
+            recorded_attempt_ids,
+            reserved_work_attempts,
+        )
+
+        report: dict[str, Any] = {
+            "released": [],
+            "unknown": [],
+            "held": [],
+            "unreconciled": [],
+            "orphan_released": [],
+            "started_processes": 0,
+        }
+        for item in reserved_work_attempts(self.store):
+            attempt_id = str(item["attempt_id"])
+            alive = claimer_process_alive(item["detail"].get("claimer_pid"))
+            if alive is None:
+                report["unreconciled"].append(attempt_id)
+                continue
+            if alive:
+                report["held"].append(attempt_id)
+                continue
+            if isinstance(item["detail"].get("worker"), dict):
+                report["unknown"].append(attempt_id)
+                continue
+            try:
+                self.reconcile_work_attempt(
+                    workspace=workspace,
+                    plan_sha256=str(item["plan_sha256"]),
+                    attempt_id=attempt_id,
+                    observation="no_effect",
+                )
+            except (OSError, RuntimeError, ValueError, PermissionError) as exc:
+                report["unreconciled"].append({"attempt_id": attempt_id, "error": type(exc).__name__})
+                logger.error("reserved attempt %s was not released after crash: %s", attempt_id, exc)
+                continue
+            report["released"].append(attempt_id)
+        admission = self._capacity_admission
+        if admission is not None:
+            try:
+                report["orphan_released"] = admission.release_unrecorded_reservations(
+                    workspace=self.workspace, recorded_attempt_ids=recorded_attempt_ids(self.store)
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                report["unreconciled"].append({"orphan": type(exc).__name__})
+                logger.error("unrecorded capacity reservation was not released: %s", exc)
+        return report
+
+    def revise_accepted_task(self, *, workspace: Path, plan_sha256: str, task_id: str) -> dict[str, Any]:
+        """Start a new version of an accepted deliverable without erasing the old verdict."""
+        self._assert_workspace(workspace)
+        from polaris.cells.roles.runtime.internal.engineering_work_plan import revise_accepted_task
+
+        with self.store.acquire_workspace(self.workspace):
+            return self._project_work_result(
+                revise_accepted_task(self.store, plan_sha256=plan_sha256, task_id=task_id)
+            )
 
     def reopen_work_task(self, *, workspace: Path, plan_sha256: str, task_id: str) -> dict[str, Any]:
         self._assert_workspace(workspace)
@@ -1153,10 +1283,12 @@ class EngineeringRunService:
 
     def _work_qa_evidence(self, request: dict[str, Any], session_id: str) -> dict[str, Any]:
         from polaris.cells.roles.runtime.internal.engineering_acceptance import (
+            historical_candidate_close_block,
             match_clause_findings,
             normalize_clause_findings,
             require_observed_clause_evidence,
         )
+        from polaris.cells.roles.runtime.internal.engineering_work_plan import reverse_product_close_block
 
         run = self.snapshot(session_id, workspace=self.workspace)
         if run.get("request_key") != request["request_key"] or run.get("instruction") != request["instruction"]:
@@ -1202,13 +1334,21 @@ class EngineeringRunService:
         arguments = json.loads(content) if isinstance(content, str) else None
         if not isinstance(arguments, dict) or arguments.get("approved") is not True:
             raise ValueError("native QA report did not approve the candidate")
+        reverse_block = reverse_product_close_block(request, arguments)
+        if reverse_block:
+            raise ValueError(reverse_block)
         findings = normalize_clause_findings(arguments.get("clause_findings"))
         clauses = [item["clause"] for item in request["criteria"]]
         coverage = match_clause_findings(clauses, findings)
         if any(coverage.matched.get(clause) != {"pass"} for clause in clauses):
             raise ValueError("independent QA has not passed every frozen plan criterion")
         require_observed_clause_evidence(
-            findings, events=events, checks=run["checks"], frame_seq=frame["seq"], report_turn_seq=observed["turn_seq"]
+            findings,
+            events=events,
+            checks=run["checks"],
+            frame_seq=frame["seq"],
+            report_turn_seq=observed["turn_seq"],
+            goal_clauses=clauses,
         )
         review = verdict.get("input_binding")
         if not isinstance(review, dict):
@@ -1237,6 +1377,20 @@ class EngineeringRunService:
             raise ValueError(
                 "candidate digest requires the verified checkpoint or a shared workspace: artifact from both submissions"
             )
+        reviewed_version = binding.get("candidate_version")
+        if not isinstance(reviewed_version, str) or not reviewed_version:
+            reviewed_version = None
+        current_version = request.get("acceptance_attempt_id")
+        if not isinstance(current_version, str) or not current_version:
+            current_version = None
+        block = historical_candidate_close_block(
+            content_hash_matches=True,
+            reviewed_version=reviewed_version if isinstance(reviewed_version, str) else None,
+            current_version=current_version if isinstance(current_version, str) else None,
+            historical_report=binding.get("historical_report") is True or review.get("historical_report") is True,
+        )
+        if block:
+            raise ValueError(block)
         return {
             "source": "engineering_run",
             "session_id": session_id,
@@ -1245,6 +1399,31 @@ class EngineeringRunService:
             "report_call_id": observed["call_id"],
             "verification_seq": verified["seq"],
         }
+
+    def _start_pairs(self, view: dict[str, Any]) -> dict[str, Any]:
+        from polaris.cells.roles.runtime.internal.engineering_start_pairs import project_start_pairs, worker_run_busy
+        from polaris.cells.roles.runtime.internal.engineering_work_worker_policy import auto_claim_grants_for_workspace
+
+        preferred: list[str] = []
+        for question in view.get("questions") or []:
+            if isinstance(question, dict) and question.get("id") == "marginal_agent":
+                ids = (question.get("answer") or {}).get("task_ids") or []
+                preferred = [str(item) for item in ids]
+        try:
+            grants = auto_claim_grants_for_workspace(self.workspace)
+            error = None
+        except (OSError, ValueError, PermissionError, RuntimeError) as exc:
+            grants = None
+            error = type(exc).__name__
+        return project_start_pairs(
+            view.get("tasks") or [],
+            view.get("attempts") or [],
+            capacity=view.get("capacity"),
+            grants=grants,
+            preferred_task_ids=preferred,
+            worker_busy=worker_run_busy,
+            grant_error=error,
+        )
 
     def _project_work_result(self, result: dict[str, Any]) -> dict[str, Any]:
         from polaris.cells.roles.runtime.internal.engineering_work_plan import work_qa_request
@@ -1255,6 +1434,7 @@ class EngineeringRunService:
         attach_worker_runs(self.store, view)
         if self._capacity_admission is not None:
             self._capacity_admission.project(view, workspace=self.workspace)
+        view["starts"] = self._start_pairs(view)
         acceptance = view.get("acceptance") or {}
         qa = acceptance.get("independent_qa") or {}
         if qa.get("source") != "engineering_run" or not qa.get("session_id"):
@@ -1272,6 +1452,192 @@ class EngineeringRunService:
             qa.update(status="verified", reason=None)
             view["product_outcome"] = "accepted"
         return result
+
+    async def review_integrated_candidate(
+        self,
+        *,
+        workspace: Path,
+        plan_sha256: str,
+        attempt_id: str,
+        scope: PermissionScope,
+        limits: RunLimits,
+    ) -> dict[str, Any]:
+        """Run independent QA against the submitted integrated candidate and bind that run."""
+        self._assert_workspace(workspace)
+        if not self._require_qa:
+            raise PermissionError("integrated candidate review requires independent QA")
+        if "report_review" not in scope.enabled_tools:
+            raise PermissionError("integrated candidate review requires report_review")
+        request = self.work_plan_qa_request(workspace=workspace, plan_sha256=plan_sha256, attempt_id=attempt_id)
+        artifacts = request["candidate_artifacts"]
+        if len(artifacts) != 1:
+            raise ValueError("integrated candidate review requires one shared workspace artifact")
+        artifact = artifacts[0]
+        digest = request["candidate_sha256"]
+        admission = self._capacity_admission
+        held_model_slot = False
+        if admission is not None and self._qa_model_needs_slot(request["request_key"]):
+            admission.reserve_model_use(
+                workspace=self.workspace,
+                plan_sha256=plan_sha256,
+                attempt_id=attempt_id,
+                pool_id=str(request["pool_id"]),
+            )
+            held_model_slot = True
+        check = "python3 -c " + json.dumps(
+            "import hashlib,pathlib; "
+            f"p=pathlib.Path({artifact!r}); "
+            f"assert hashlib.sha256(p.read_bytes()).hexdigest()=={digest!r}"
+        )
+        command = RoleRunCommand(
+            request["request_key"],
+            "director",
+            request["instruction"],
+            self.workspace,
+            required_checks=(check,),
+        )
+        try:
+            session_id = await self.start(
+                command,
+                scope=scope,
+                limits=limits,
+                request_key=request["request_key"],
+                permission_profile_id=self._current_profile_id(scope),
+            )
+            await self.wait(session_id, workspace=self.workspace)
+            return self.bind_work_plan_qa(
+                workspace=workspace,
+                plan_sha256=plan_sha256,
+                attempt_id=attempt_id,
+                session_id=session_id,
+            )
+        finally:
+            if held_model_slot and admission is not None:
+                admission.release_model_use(
+                    workspace=self.workspace, plan_sha256=plan_sha256, attempt_id=attempt_id
+                )
+
+    def _qa_model_needs_slot(self, request_key: str) -> bool:
+        existing = self.store.find_request(request_key)
+        if existing is None:
+            return True
+        try:
+            row = self.store.load_run(existing, workspace=self.workspace)
+        except KeyError:
+            return True
+        return row.get("status") not in _TERMINAL
+
+    async def adopt_worker_candidate(
+        self,
+        *,
+        workspace: Path,
+        plan_sha256: str,
+        attempt_id: str,
+        parent_instance: str,
+        resolve_peer: Callable[[str], dict[str, Any]],
+        fetch_outputs: Callable[..., Awaitable[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        """Submit one worker candidate from the host's registered export, never a client path."""
+        from polaris.cells.roles.runtime.internal.engineering_work_integration import submit_worker_candidate
+
+        self._assert_workspace(workspace)
+        return await submit_worker_candidate(
+            self,
+            workspace=workspace,
+            plan_sha256=plan_sha256,
+            attempt_id=attempt_id,
+            parent_instance=parent_instance,
+            resolve_peer=resolve_peer,
+            fetch_outputs=fetch_outputs,
+        )
+
+    def export_worker_artifacts(
+        self,
+        *,
+        workspace: Path,
+        session_id: str,
+        local_instance: str,
+        parent_instance: str,
+        verification_seq: int,
+        checkpoint_sha256: str,
+        include_contents: bool,
+    ) -> dict[str, Any]:
+        """Export only the frozen worker outputs. The caller does not choose files."""
+        from polaris.cells.roles.runtime.internal.engineering_work_integration import export_worker_outputs
+
+        self._assert_workspace(workspace)
+        return export_worker_outputs(
+            self,
+            workspace=workspace,
+            session_id=session_id,
+            local_instance=local_instance,
+            parent_instance=parent_instance,
+            verification_seq=verification_seq,
+            checkpoint_sha256=checkpoint_sha256,
+            include_contents=include_contents,
+        )
+
+    async def integrate_adopted_workers(
+        self,
+        *,
+        workspace: Path,
+        plan_sha256: str,
+        attempt_id: str,
+        parent_instance: str,
+        destination: str,
+        scope: PermissionScope,
+        limits: RunLimits,
+        resolve_peer: Callable[[str], dict[str, Any]],
+        fetch_outputs: Callable[..., Awaitable[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        """Materialize accepted worker outputs at the host-selected destination."""
+        from polaris.cells.roles.runtime.internal.engineering_work_integration import integrate_worker_candidates
+
+        self._assert_workspace(workspace)
+        return await integrate_worker_candidates(
+            self,
+            workspace=workspace,
+            plan_sha256=plan_sha256,
+            attempt_id=attempt_id,
+            parent_instance=parent_instance,
+            destination=destination,
+            scope=scope,
+            limits=limits,
+            resolve_peer=resolve_peer,
+            fetch_outputs=fetch_outputs,
+        )
+
+    async def retry_known_integration(
+        self,
+        *,
+        workspace: Path,
+        plan_sha256: str,
+        attempt_id: str,
+        parent_instance: str,
+        destination: str,
+        scope: PermissionScope,
+        limits: RunLimits,
+        resolve_peer: Callable[[str], dict[str, Any]],
+        fetch_outputs: Callable[..., Awaitable[dict[str, Any]]],
+        known_version: str,
+    ) -> dict[str, Any]:
+        """Retry a conflicting integration by adopting only the retained known file version."""
+        from polaris.cells.roles.runtime.internal.engineering_work_integration import integrate_worker_candidates
+
+        self._assert_workspace(workspace)
+        return await integrate_worker_candidates(
+            self,
+            workspace=workspace,
+            plan_sha256=plan_sha256,
+            attempt_id=attempt_id,
+            parent_instance=parent_instance,
+            destination=destination,
+            scope=scope,
+            limits=limits,
+            resolve_peer=resolve_peer,
+            fetch_outputs=fetch_outputs,
+            known_version=known_version,
+        )
 
     def bind_work_plan_qa(
         self, *, workspace: Path, plan_sha256: str, attempt_id: str, session_id: str
@@ -1490,6 +1856,13 @@ class EngineeringRunService:
         permission_profile_id: str | None = None,
     ) -> str:
         self._assert_workspace(command.workspace)
+        bound_check = bind_host_persistence_check(
+            command.instruction, command.required_checks, self._host_persistence_check
+        )
+        if command.persistence_check is not None and command.persistence_check != bound_check:
+            raise ValueError("persistence check is host-declared and cannot be supplied by the request")
+        if bound_check is not None and command.persistence_check != bound_check:
+            command = replace(command, persistence_check=bound_check)
         self._publication_loop = asyncio.get_running_loop()
         from polaris.cells.roles.runtime.internal.engineering_verification import EngineeringVerification
         from polaris.kernelone.tool_execution.tool_spec_registry import ToolSpecRegistry
@@ -1558,7 +1931,19 @@ class EngineeringRunService:
                 role=command.role,
                 payload={"engine_version": self.engine_version},
             )
+            from polaris.cells.roles.runtime.internal.engineering_filesystem_capability import (
+                read_filesystem_capability,
+            )
+
+            self.store.append_event(
+                session_id,
+                kind="filesystem_capability_asserted",
+                role=command.role,
+                payload=read_filesystem_capability(self.workspace),
+            )
             self._cancellations[session_id] = cancel
+            self._progress_at.setdefault(session_id, time.time())
+            self._run_roles[session_id] = command.role
             self._tasks[session_id] = asyncio.create_task(
                 self._drive(command, scope=scope, limits=limits, cancel=cancel, lock=lock, collaborative=collaborative),
                 name=f"engineering:{session_id}",
@@ -2258,14 +2643,13 @@ class EngineeringRunService:
         selected_categories: tuple[str, ...] = ()
         if os.environ.get("KERNELONE_MCP_AGI_SELECT", "0").strip().lower() in {"1", "true", "on"}:
             try:
-                from polaris.infrastructure.mcp.catalog import McpToolCatalog
-                from polaris.infrastructure.mcp.client import load_server_configs
+                from polaris.infrastructure.mcp.engineering_bridge import workspace_catalog
                 from polaris.infrastructure.mcp.selector import (
                     SELECT_SYSTEM,
                     select_categories,
                 )
 
-                catalog = McpToolCatalog.from_configs(load_server_configs()).refresh()
+                catalog = workspace_catalog(self.workspace)
                 categories = ", ".join(sorted({entry.category for entry in catalog.entries.values()}))
                 answer = await _client.invoke(
                     AIRequest(
@@ -2846,6 +3230,18 @@ class EngineeringRunService:
 
 
 
+    async def _observe_linked_cancel(
+        self, session_id: str, host: asyncio.Event, wait_host: Callable[[], Awaitable[None]]
+    ) -> None:
+        await wait_host()
+        if host.is_set():
+            self.store.append_event(
+                session_id,
+                kind="role_cancellation_observed",
+                role="qa",
+                payload={"source": "host_cancel"},
+            )
+
     async def _run_isolated_qa(
         self,
         command: RoleRunCommand,
@@ -2854,15 +3250,25 @@ class EngineeringRunService:
         limits: RunLimits,
         cancel: asyncio.Event,
     ) -> RoleRunResult:
-        """Run QA against its own deadline, then restore the Director's owner limits."""
+        """Run QA against its own deadline and a linked cancellation event."""
         qa_limits = self._qa_review_limits(limits, command.session_id)
         owner = self._owner.get()
+        role_cancel, wait_host = link_role_cancellation(cancel)
+        self.store.append_event(
+            command.session_id,
+            kind="role_cancellation_linked",
+            role="qa",
+            payload={"source": "host_cancel", "independent_event": True},
+        )
+        forwarder = asyncio.create_task(self._observe_linked_cancel(command.session_id, cancel, wait_host))
         token = None
-        if owner is not None and qa_limits is not limits:
-            token = self._owner.set((owner[0], owner[1], qa_limits, owner[3], owner[4]))
+        if owner is not None:
+            token = self._owner.set((owner[0], owner[1], qa_limits, role_cancel, owner[4]))
         try:
-            return await self.run_role(command, scope=scope, limits=qa_limits, cancel=cancel)
+            return await self.run_role(command, scope=scope, limits=qa_limits, cancel=role_cancel)
         finally:
+            forwarder.cancel()
+            await asyncio.gather(forwarder, return_exceptions=True)
             if token is not None:
                 self._owner.reset(token)
 
@@ -3165,6 +3571,21 @@ class EngineeringRunService:
             ):
                 verdict, feedback, selected = interpret_review_reports([event["payload"] for event in reports])
                 report = reports[selected] if selected is not None else None
+                if verdict == "approved" and frame is not None:
+                    from polaris.cells.roles.runtime.internal.engineering_roles import qa_execution_authorized
+
+                    bound = next(
+                        (
+                            event
+                            for event in reversed(events)
+                            if event["kind"] == "role_execution_bound"
+                            and event["role"] == "qa"
+                            and event["payload"].get("frame_seq") == frame["seq"]
+                        ),
+                        None,
+                    )
+                    if bound is None or not qa_execution_authorized(bound["payload"]):
+                        verdict, feedback = "unknown", "QA approval requires the current read-only execution binding."
                 if verdict == "approved" and report is not None and frame is not None:
                     require_observed_clause_evidence(
                         normalize_clause_findings(json.loads(report["payload"]["content"]).get("clause_findings")),
@@ -3172,6 +3593,7 @@ class EngineeringRunService:
                         checks=row["checks"],
                         frame_seq=frame["seq"],
                         report_turn_seq=report["payload"]["turn_seq"],
+                        goal_clauses=extract_goal_clauses(str(row.get("instruction") or "")),
                     )
                     if web_entry is not None:
                         gap = browser_review_gap(
@@ -3211,36 +3633,38 @@ class EngineeringRunService:
         return verdict, feedback
 
     async def _watch_run_liveness(self, session_id: str) -> None:
-        """卡死看门狗：运行期长时间无新事件就 fail-closed。
+        """Fail closed when a running owner stops producing events.
 
-        实测真实项目：workspace 在 drvfs（WSL2 9p）上，9p RPC 无超时，
-        一个线程卡在 p9_client_rpc（D 状态）就能让整个 run 永久挂起 ——
-        run 显示 running/pm running，但事件与日志都不再增长。
-        没有看门狗时只能靠人发现（本次即用户报告"卡死了"）。
-
-        判据：run 仍在 running 且 **stall_timeout 秒内没有任何新事件**。
-        触发后走既有的 cancel 路径（保留已提交观察，标记 interrupted/unknown），
-        不静默重试、不假装还在工作。
+        A workspace on WSL2 9p/drvfs can leave a thread in uninterruptible
+        IO. The watchdog records that breach and signals cancellation, but it
+        does not join the waiter and does not try to interrupt it. Joining
+        that waiter is what previously pinned the control plane.
         """
 
         timeout_s = float(os.environ.get("KERNELONE_RUN_STALL_TIMEOUT_S", "900"))
-        poll_s = 30.0
+        poll_s = float(os.environ.get("KERNELONE_RUN_STALL_POLL_S", "30"))
+        cancel_wait_s = float(os.environ.get("KERNELONE_RUN_STALL_CANCEL_WAIT_S", "5"))
         while True:
             await asyncio.sleep(poll_s)
             task = self._tasks.get(session_id)
             if task is None or task.done():
                 return
-            row = self.store.load_run(session_id, workspace=self.workspace)
-            if row["status"] != "running":
+            progress = self._progress_at.get(session_id)
+            if progress is None:
+                progress = await self._bounded_store_progress(session_id, cancel_wait_s)
+            if progress is None:
+                self._host_stall(
+                    {
+                        "session_id": session_id,
+                        "workspace": str(self.workspace),
+                        "breach": "workspace_journal_unreadable",
+                        "hypothesis_breached": True,
+                        "workspace_journal": "uninterruptible",
+                        "interruption_attempted": False,
+                    }
+                )
                 return
-            try:
-                events = self.store.load_events(session_id)
-            except Exception:  # noqa: BLE001 - 看门狗不因读取失败退出
-                continue
-            if not events:
-                continue
-            latest = max(float(event["created_at"]) for event in events)
-            idle = time.time() - latest
+            idle = time.time() - progress
             if idle < timeout_s:
                 continue
             logger.warning(
@@ -3248,16 +3672,48 @@ class EngineeringRunService:
                 session_id,
                 idle,
             )
-            self.store.append_event(
-                session_id,
-                kind="run_stalled",
-                role=row.get("role") or "director",
-                payload={"idle_seconds": round(idle, 1), "timeout_seconds": timeout_s},
+            from polaris.cells.roles.runtime.internal.engineering_filesystem_capability import (
+                stall_breach_payload,
             )
+
+            capability = self._filesystem_capability.get(session_id)
+            role = self._run_roles.get(session_id) or "director"
+            breach = stall_breach_payload(idle_seconds=idle, timeout_seconds=timeout_s, capability=capability)
+            self._host_stall(
+                {
+                    **breach,
+                    "session_id": session_id,
+                    "workspace": str(self.workspace),
+                    "phase": "detected",
+                    "interruption_attempted": False,
+                }
+            )
+            cancel_event = self._cancellations.get(session_id)
+            if cancel_event is not None:
+                cancel_event.set()
+            owner_yielded = await self._owner_yielded(task, cancel_wait_s)
+            observation = {
+                "waiter_state": "yielded" if owner_yielded else "uninterruptible",
+                "interruption_attempted": False,
+                "owner_yielded": owner_yielded,
+                "cancel_signaled": cancel_event is not None,
+            }
+            recorded = await self._bounded_store_stall(
+                session_id, role, breach, observation, owner_yielded, cancel_wait_s
+            )
+            self._host_stall(
+                {
+                    **breach,
+                    **observation,
+                    "session_id": session_id,
+                    "workspace": str(self.workspace),
+                    "phase": "waiter",
+                    "workspace_journal": "recorded" if recorded else "uninterruptible",
+                }
+            )
+            if not owner_yielded or not recorded:
+                return
             await self.cancel(session_id, workspace=self.workspace)
-            # 可选：卡死后自动续跑（默认关）。drvfs（WSL2 9p）的 p9_client_rpc
-            # 无超时，一次阻塞就会 fail-closed；开启后宿主自动续跑，保留已提交观察，
-            # 不让一次瞬时 IO 阻塞终止整个任务。
             if os.environ.get("KERNELONE_RUN_AUTO_RESUME", "0").strip().lower() in {"1", "true", "on"}:
                 try:
                     await asyncio.sleep(float(os.environ.get("KERNELONE_RUN_AUTO_RESUME_DELAY_S", "5")))
@@ -3265,6 +3721,77 @@ class EngineeringRunService:
                 except Exception as exc:  # noqa: BLE001 - 续跑失败保持 fail-closed
                     logger.warning("engineering run %s 自动续跑失败：%s", session_id, exc)
             return
+
+
+    def _host_stall(self, record: dict[str, Any]) -> None:
+        from polaris.cells.roles.runtime.internal.engineering_filesystem_capability import record_host_stall
+
+        try:
+            record_host_stall(record)
+        except OSError as exc:
+            logger.warning("host stall journal unavailable: %s", exc)
+
+    async def _bounded_store_progress(self, session_id: str, wait_seconds: float) -> float | None:
+        def read() -> float | None:
+            events = self.store.load_events(session_id)
+            if not events:
+                return None
+            return max(float(event["created_at"]) for event in events)
+
+        worker = asyncio.create_task(asyncio.to_thread(read))
+        try:
+            return await asyncio.wait_for(asyncio.shield(worker), timeout=wait_seconds)
+        except TimeoutError:
+            return None
+
+    async def _bounded_store_stall(
+        self,
+        session_id: str,
+        role: str,
+        breach: dict[str, Any],
+        observation: dict[str, Any],
+        owner_yielded: bool,
+        wait_seconds: float,
+    ) -> bool:
+        def write() -> None:
+            self.store.append_event(session_id, kind="run_stalled", role=role, payload=breach)
+            self.store.append_event(session_id, kind="stall_waiter_observed", role=role, payload=observation)
+            if not owner_yielded:
+                self.store.update_run(
+                    session_id,
+                    status="interrupted",
+                    verification="unknown",
+                    text="Run stalled. The physical waiter did not yield. Interruption was not attempted.",
+                )
+
+        worker = asyncio.create_task(asyncio.to_thread(write))
+        try:
+            await asyncio.wait_for(asyncio.shield(worker), timeout=wait_seconds)
+        except TimeoutError:
+            return False
+        return True
+
+    async def _owner_yielded(self, task: asyncio.Task[RoleRunResult], wait_seconds: float) -> bool:
+        """Return whether the owner stopped. Never cancel or kill the waiter."""
+        if task.done():
+            return True
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=wait_seconds)
+        except TimeoutError:
+            return False
+        return task.done()
+
+    def _current_profile_id(self, scope: PermissionScope) -> str | None:
+        resolver = self._permission_resolver
+        if resolver is None:
+            return None
+        for profile_id in ("workspace", "worker-only"):
+            try:
+                if resolver({"permission_profile_id": profile_id}) == scope:
+                    return profile_id
+            except (OSError, ValueError, RuntimeError, PermissionError):
+                continue
+        return None
 
     def _revalidated_scope(self, row: dict[str, Any]) -> PermissionScope:
         """Re-admit saved grants against current host policy; never infer authority."""

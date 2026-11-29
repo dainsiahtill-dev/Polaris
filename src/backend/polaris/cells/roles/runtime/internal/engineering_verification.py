@@ -16,6 +16,8 @@ import json
 import os
 import platform
 import re
+import secrets
+import shlex
 import stat
 import sys
 from collections.abc import Callable, Iterator, Mapping
@@ -553,8 +555,10 @@ class EngineeringVerification:
         digest = hashlib.sha256()
 
         def ignored(path: Path) -> bool:
-            return path.is_relative_to(self.workspace / ".polaris") or (
-                not include_outputs and any(path.is_relative_to(root) for root in self.output_roots)
+            return (
+                path.is_relative_to(self.workspace / ".polaris")
+                or path.is_relative_to(self.workspace / "host-persistence-probe")
+                or (not include_outputs and any(path.is_relative_to(root) for root in self.output_roots))
             )
 
         def feed(path: Path, *, cache_input: bool = False) -> None:
@@ -723,8 +727,10 @@ class EngineeringVerification:
         entries: dict[str, object] = {}
 
         def ignored(path: Path) -> bool:
-            return path.is_relative_to(self.workspace / ".polaris") or (
-                not include_outputs and any(path.is_relative_to(root) for root in self.output_roots)
+            return (
+                path.is_relative_to(self.workspace / ".polaris")
+                or path.is_relative_to(self.workspace / "host-persistence-probe")
+                or (not include_outputs and any(path.is_relative_to(root) for root in self.output_roots))
             )
 
         def inspect(path: Path, filesystem: KernelFileSystem, *, cache_input: bool = False) -> None:
@@ -798,6 +804,97 @@ class EngineeringVerification:
                 source[name] = stripped
         return source
 
+
+    def _host_pin(self, run: Mapping[str, Any]) -> str | None:
+        """Saved host pin. A workspace entry file the model can write is not authority."""
+        scope = run.get("scope")
+        if not isinstance(scope, dict):
+            return None
+        check = scope.get("host_persistence_check")
+        if not isinstance(check, str) or not check.strip() or check != check.strip() or "\n" in check or "\0" in check:
+            return None
+        return check
+
+    def _instruction_requires_reopen(self, instruction: str) -> bool:
+        from polaris.cells.roles.runtime.internal.engineering_acceptance import (
+            clause_requires_retained_state,
+            extract_goal_clauses,
+        )
+
+        return any(clause_requires_retained_state(clause) for clause in extract_goal_clauses(instruction))
+
+    async def _stamp_reopen_if_host_observed(
+        self,
+        observation: ToolObservation,
+        command: str,
+        execution_policy: object,
+        instruction: str,
+        required_checks: tuple[str, ...] = (),
+        host_pin: str | None = None,
+    ) -> ToolObservation:
+        """Stamp only a saved host pin after the host's own reopen read."""
+        if (
+            not observation.ok
+            or observation.exit_code != 0
+            or observation.interrupted
+            or observation.timed_out
+            or command not in required_checks
+            or command != host_pin
+            or not self._instruction_requires_reopen(instruction)
+        ):
+            return observation
+        from dataclasses import replace
+
+        from polaris.cells.roles.runtime.internal.engineering_acceptance import (
+            host_retained_stamp,
+            merge_host_retained_stamp,
+        )
+
+        nonce = secrets.token_hex(16)
+        try:
+            loaded = await self._host_reopen_stdout(command, nonce, execution_policy)
+        except (OSError, ValueError, RuntimeError, PathSecurityError):
+            return observation
+        stamp = host_retained_stamp(loaded, nonce)
+        if stamp is None:
+            return observation
+        return replace(observation, content=merge_host_retained_stamp(observation.content, stamp))
+
+    async def _host_reopen_stdout(self, command: str, nonce: str, execution_policy: object) -> str:
+        probe = self.workspace / "host-persistence-probe" / nonce
+        probe.mkdir(parents=True, exist_ok=True)
+        quoted = shlex.quote(command)
+        store = shlex.quote(str(probe))
+        save = (
+            f"env POLARIS_PERSISTENCE_MODE=save POLARIS_PERSISTENCE_NONCE={shlex.quote(nonce)} "
+            f"POLARIS_PERSISTENCE_STORE={store} sh -c {quoted}"
+        )
+        load = (
+            "env -u POLARIS_PERSISTENCE_NONCE POLARIS_PERSISTENCE_MODE=load "
+            f"POLARIS_PERSISTENCE_STORE={store} sh -c {quoted}"
+        )
+        await self.tools.execute(
+            "host-reopen-save",
+            "execute_command",
+            {"command": save, "timeout": 30},
+            execution_policy=execution_policy,
+            extra_write_roots=(probe,),
+        )
+        loaded = await self.tools.execute(
+            "host-reopen-load",
+            "execute_command",
+            {"command": load, "timeout": 30},
+            execution_policy=execution_policy,
+            extra_write_roots=(probe,),
+        )
+        try:
+            payload = json.loads(loaded.content)
+        except ValueError:
+            return loaded.content
+        card = payload.get("command_card") if isinstance(payload, dict) else None
+        preview = card.get("stdout_preview") if isinstance(card, dict) else None
+        return preview if isinstance(preview, str) else ""
+
     async def run_verification(
         self,
         commands: tuple[str, ...],
@@ -825,6 +922,11 @@ class EngineeringVerification:
             )
 
         run = self.store.load_run(session_id, workspace=self.workspace)
+        from polaris.cells.roles.runtime.internal.engineering_acceptance import host_candidate_version
+
+        stamped = host_candidate_version(str(run.get("instruction") or ""))
+        if stamped is not None:
+            binding["candidate_version"] = stamped
         from polaris.cells.roles.runtime.internal.engineering_execution_policy import resolve_execution_policy
 
         execution_policy = resolve_execution_policy(run.get("verification_execution_policy"))
@@ -879,6 +981,9 @@ class EngineeringVerification:
             # real project tree that takes seconds; running it on the event
             # loop stalls the provider request that is waiting for its
             # answer and steals its wall-clock budget.
+            host_pin = self._host_pin(run)
+            if host_pin and self._instruction_requires_reopen(str(run.get("instruction") or "")):
+                (self.workspace / "host-persistence-probe").mkdir(parents=True, exist_ok=True)
             binding["source_manifest"] = self._source_view(
                 await asyncio.to_thread(self._manifest, include_outputs=False)
             )
@@ -914,6 +1019,14 @@ class EngineeringVerification:
                 )
                 observation = await self.tools.execute(
                     call_id, "execute_command", arguments, execution_policy=execution_policy
+                )
+                observation = await self._stamp_reopen_if_host_observed(
+                    observation,
+                    command,
+                    execution_policy,
+                    str(run.get("instruction") or ""),
+                    tuple(item for item in (run.get("required_checks") or ()) if isinstance(item, str)),
+                    host_pin,
                 )
                 self.store.record_tool_observation(
                     session_id, turn_seq=turn_seq, observation=observation, role="director"

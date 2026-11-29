@@ -227,6 +227,17 @@ def _branches(owner:EngineeringRunService,plan:str,attempt_id:str)->tuple[dict[s
     return attempt,selected
 
 
+def _note_incompatible(owner:EngineeringRunService,plan:str,attempt:str,path:str,retained:str|None,rejected:str|None)->None:
+    with _plan_transaction(owner.store,plan) as db:
+        row=db.execute("SELECT detail_json FROM engineering_work_attempts WHERE attempt_id=? AND plan_sha256=?",(attempt,plan)).fetchone()
+        if not row:
+            raise EngineeringSessionConflictError("integration attempt disappeared")
+        detail=json.loads(row[0])
+        detail["integration_conflict"]={"path":path,"retained_sha256":retained,"rejected_sha256":rejected}
+        db.execute("UPDATE engineering_work_attempts SET detail_json=? WHERE attempt_id=?",(json.dumps(detail,ensure_ascii=False),attempt))
+        _changed_view(owner.store,db,plan,attempt_id=attempt,transition="candidate_incompatible")
+
+
 def _record(owner:EngineeringRunService,plan:str,attempt:str,record:dict[str,Any])->None:
     with _plan_transaction(owner.store,plan) as db:
         row=db.execute("SELECT detail_json FROM engineering_work_attempts WHERE attempt_id=? AND plan_sha256=?",(attempt,plan)).fetchone()
@@ -282,6 +293,29 @@ def _tree(workspace:Path,dest:str,manifest:dict[str,Any])->None:
         raise ValueError("candidate is missing a submitted member")
 
 
+def _recorded_effect_matches(workspace:Path,destination:str,record:Mapping[str,Any])->bool:
+    """True only when the lost receipt's directory and every declared byte are still on disk."""
+    manifest=record.get("manifest")
+    directory=record.get("directory")
+    if not isinstance(manifest,dict) or manifest.get("destination")!=destination:
+        return False
+    if not isinstance(directory,list) or len(directory)!=2 or any(type(item) is not int for item in directory):
+        return False
+    try:
+        exists=read_guarded_metadata(str(workspace),destination)
+    except GuardedMetadataError as error:
+        if error.code=="guarded_metadata_missing":
+            return False
+        raise
+    if [exists.device,exists.inode]!=directory:
+        return False
+    try:
+        _tree(workspace,destination,manifest)
+    except ValueError:
+        return False
+    return True
+
+
 def verify_adopted_candidate(owner:EngineeringRunService,plan_sha256:str,candidate_sha256:str,result_manifest:Mapping[str,Any])->None:
     candidates=[r["detail_json"]["adoption"] for r in read_work_attempts(owner.store,plan_sha256) if "adoption" in r["detail_json"]]
     if not candidates:
@@ -302,12 +336,22 @@ def verify_adopted_candidate(owner:EngineeringRunService,plan_sha256:str,candida
 
 
 async def integrate_worker_candidates(owner:EngineeringRunService,*,workspace:Path,plan_sha256:str,attempt_id:str,parent_instance:str,
-                                      destination:str,scope:PermissionScope,limits:RunLimits,resolve_peer:Resolver,fetch_outputs:Fetcher)->dict[str,Any]:
+                                      destination:str,scope:PermissionScope,limits:RunLimits,resolve_peer:Resolver,fetch_outputs:Fetcher,
+                                      known_version:str|None=None)->dict[str,Any]:
     owner._assert_workspace(workspace)
     source_paths([destination])
     if not eligible_path(workspace,destination,scope,write=True):
         raise PermissionError("host policy does not authorize this candidate destination")
     attempt,branches=await run_owned_io(partial(_branches,owner,plan_sha256,attempt_id))
+    conflict=attempt["detail_json"].get("integration_conflict")
+    if known_version is not None:
+        if type(known_version) is not str or len(known_version)!=64 or any(ch not in "0123456789abcdef" for ch in known_version):
+            raise ValueError("known version must be a 64 character sha256")
+        if not isinstance(conflict,dict) or conflict.get("retained_sha256")!=known_version or conflict.get("rejected_sha256")==known_version:
+            raise ValueError("selected version is not the retained known version")
+        if not isinstance(conflict.get("path"),str) or not conflict["path"]:
+            raise ValueError("selected version is not the retained known version")
+    selected_path=conflict["path"] if known_version is not None and isinstance(conflict,dict) else None
     if attempt["detail_json"].get("adoption",{}).get("manifest",{}).get("destination",destination)!=destination:
         raise EngineeringSessionConflictError("integration attempt already selected a different destination")
     sources=[]
@@ -322,7 +366,15 @@ async def integrate_worker_candidates(owner:EngineeringRunService,*,workspace:Pa
             raise ValueError("accepted branch differs from the verified worker checkpoint")
         sources.append(source)
         for path,item in items.items():
-            if path==MARKER or path.startswith(MARKER+"/") or (path in files and (files[path]!=item or bodies[path]!=data[path])):
+            incompatible=path==MARKER or path.startswith(MARKER+"/") or (path in files and (files[path]!=item or bodies[path]!=data[path]))
+            if incompatible and known_version is not None and path==selected_path and path in files and files[path].get("sha256")==known_version and item.get("sha256")!=known_version:
+                continue
+            if incompatible:
+                retained = files.get(path)
+                await run_owned_io(partial(
+                    _note_incompatible, owner, plan_sha256, attempt_id, path,
+                    None if retained is None else retained.get("sha256"), item.get("sha256"),
+                ))
                 raise ValueError("incompatible worker files for candidate path "+path)
             if path not in files:
                 size+=item["bytes"]
@@ -334,6 +386,8 @@ async def integrate_worker_candidates(owner:EngineeringRunService,*,workspace:Pa
         raise ValueError("incompatible candidate file and directory")
     manifest={"schema":"engineering.integrated-candidate.v1","parent_instance":parent_instance,"plan_sha256":plan_sha256,
               "attempt_id":attempt_id,"destination":destination,"sources":sources,"files":[files[n] for n in sorted(files)]}
+    if known_version is not None:
+        manifest["known_version"]={"path":selected_path,"sha256":known_version}
     marker=_wire(manifest)
     if len(marker)>DESCRIPTOR_LIMIT:
         raise ValueError("candidate manifest exceeds the descriptor bound")
@@ -348,6 +402,14 @@ async def integrate_worker_candidates(owner:EngineeringRunService,*,workspace:Pa
             old=live["detail_json"].get("adoption")
             if old and old.get("candidate_sha256")!=sha:
                 raise EngineeringSessionConflictError("integration attempt already has a different source candidate")
+            if old and old.get("phase") in {"unknown","staging"} and (old.get("phase")=="unknown" or old.get("directory")):
+                matched=live["status"] in {"reserved","submitted","accepted"} and _recorded_effect_matches(workspace,destination,old)
+                if not matched:
+                    if old.get("phase")!="unknown":
+                        _record(owner,plan_sha256,attempt_id,{**old,"phase":"unknown","failure":"unconfirmed"})
+                    raise ValueError("unconfirmed integration effect; refusing another write")
+                old={**old,"phase":"materialized"}
+                _record(owner,plan_sha256,attempt_id,old)
             if old and old.get("phase")=="materialized":
                 _tree(workspace,destination,manifest)
                 return _submit(owner,plan_sha256,attempt_id,sha,evidence)
@@ -365,6 +427,8 @@ async def integrate_worker_candidates(owner:EngineeringRunService,*,workspace:Pa
             if exists and (not old or old.get("directory")!=[exists.device,exists.inode]):
                 raise EngineeringSessionConflictError("candidate destination already exists without a matching directory receipt")
             record=old or {"phase":"staging","manifest":manifest,"candidate_sha256":sha,"deadline":limits.deadline}
+            if known_version is not None:
+                record={**record,"known_version":{"path":selected_path,"sha256":known_version}}
             if record["deadline"] is not None and time.time()>=record["deadline"]:
                 raise TimeoutError("original integration deadline expired")
             _record(owner,plan_sha256,attempt_id,record)

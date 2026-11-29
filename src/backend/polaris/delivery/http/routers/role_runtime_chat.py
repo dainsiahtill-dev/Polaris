@@ -245,6 +245,11 @@ async def execute_role_chat_nonstreaming(
     if Path(workspace) != service.workspace:
         raise PermissionError("engineering chat cannot rebind the process workspace")
     if intent == "execute":
+        from polaris.cells.roles.runtime.internal.engineering_acceptance import (
+            reject_caller_persistence_override,
+        )
+
+        reject_caller_persistence_override(values)
         forbidden = {"scope", "read_roots", "write_roots", "enabled_tools", "network_allowed", "limits", "deadline"}
         if forbidden.intersection(values):
             raise ValueError("engineering scope and limits are controlled by host settings")

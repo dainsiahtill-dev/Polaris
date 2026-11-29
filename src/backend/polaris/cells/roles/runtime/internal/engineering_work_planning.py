@@ -23,6 +23,7 @@ from polaris.cells.roles.runtime.internal.engineering_work_plan import (
     _require_id,
     ensure_work_plan_schema,
     freeze_work_plan,
+    reverse_project_declared,
 )
 from polaris.cells.roles.runtime.public.contracts.engineering_run import RunLimits
 from polaris.kernelone.llm.contracts.core import AIResponse
@@ -50,6 +51,13 @@ depends on integration and covers all PM criterion IDs through its covers array.
 Describe proposed work, never claim execution or acceptance. Output JSON only.
 Project and PM document:
 """
+
+
+_REVERSE_FACT_KEYS = ("reference", "input_domain", "comparison", "tolerance", "counterexamples")
+
+
+def _reverse_declared(goal: str, materials: Sequence[str]) -> bool:
+    return reverse_project_declared(goal, materials)
 
 
 def _json(value: object) -> str:
@@ -129,10 +137,18 @@ def attach_plan_authoring(store: EngineeringSessionStore, view: dict[str, Any]) 
 
 def _pm_document(text: str, goal: str, materials: list[str], clauses: list[str]) -> dict[str, Any]:
     pm = decode_research_json(text.encode("utf-8"))
+    reverse = _reverse_declared(goal, materials)
     fields = {"goal", "materials", "completion_criteria"}
     if len(clauses) > 1:
         fields.add("source_coverage")
+    if reverse:
+        fields.update(_REVERSE_FACT_KEYS)
+        fields.add("kind")
     if not isinstance(pm, dict) or set(pm) != fields:
+        if reverse:
+            raise ValueError(
+                "reverse PM output must fix reference, input domain, comparison, tolerance and counterexamples"
+            )
         raise ValueError("PM output must contain goal, materials and completion_criteria")
     if pm["goal"] != goal or pm["materials"] != materials:
         raise ValueError("PM output changed the supplied goal or materials")
@@ -147,6 +163,26 @@ def _pm_document(text: str, goal: str, materials: list[str], clauses: list[str])
         if item["id"] in ids or not isinstance(item["statement"], str) or not item["statement"].strip():
             raise ValueError("invalid or duplicate PM criterion")
         ids.add(item["id"])
+    if reverse:
+        if pm.get("kind") != "reverse":
+            raise ValueError(
+                "reverse PM output must fix reference, input domain, comparison, tolerance and counterexamples"
+            )
+        for key in ("reference", "input_domain", "comparison", "tolerance"):
+            value = pm.get(key)
+            if not isinstance(value, str) or not value.strip() or "\0" in value:
+                raise ValueError(
+                    "reverse PM output must fix reference, input domain, comparison, tolerance and counterexamples"
+                )
+        examples = pm.get("counterexamples")
+        if (
+            not isinstance(examples, list)
+            or not examples
+            or any(not isinstance(item, str) or not item.strip() or "\0" in item for item in examples)
+        ):
+            raise ValueError(
+                "reverse PM output must fix reference, input domain, comparison, tolerance and counterexamples"
+            )
     if len(clauses) > 1:
         coverage = pm.pop("source_coverage")
         if (
@@ -263,6 +299,12 @@ async def author_work_plan(
             prompt += (
                 "\nAlso return source_coverage, an object mapping every exact source clause below to its "
                 "nonempty list of completion criterion IDs:\n" + _json(clauses)
+            )
+        if _reverse_declared(goal, references):
+            prompt += (
+                "\nThis goal declares a reverse project. Also return kind as the string reverse, plus "
+                "reference, input_domain, comparison, tolerance, and counterexamples. counterexamples is a "
+                "nonempty array of strings. Do not omit or rewrite those five facts.\n"
             )
         remaining = min(limits.max_output_bytes, 2 * 1024 * 1024)
         try:

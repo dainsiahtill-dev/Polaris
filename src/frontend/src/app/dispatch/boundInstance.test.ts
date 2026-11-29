@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { resolveBoundInstanceId, resolveWorkerWorkbench, type BoundInstanceRecord } from './boundInstance';
+import { agentOpenTarget, resolveBoundInstanceId, resolveWorkerWorkbench, type BoundInstanceRecord } from './boundInstance';
 import type { PolarisInstance } from '@/services/instances';
 
 const forward: BoundInstanceRecord = {
@@ -75,5 +75,26 @@ describe('worker workbench binding', () => {
     expect(resolveWorkerWorkbench([{ ...peer, token: '' }], run)).toBeNull();
     expect(resolveWorkerWorkbench([{ ...peer, backend_alive: false }], run)).toBeNull();
     expect(resolveWorkerWorkbench([{ ...peer, frontend_url: 'javascript:alert(0)' }], run)).toBeNull();
+  });
+});
+
+describe('agentOpenTarget', () => {
+  const page = { instanceId: 'inst-1', workspace: '/workspace/scoped' };
+
+  it('opens the specified local engineering run', () => {
+    expect(agentOpenTarget(page, { instance: 'inst-1', workspace: '/workspace/scoped', runId: 'run-old' })).toEqual({
+      action: 'local',
+    });
+  });
+
+  it('does not open another workspace when the run id matches', () => {
+    expect(
+      agentOpenTarget(page, { instance: 'inst-1', workspace: '/workspace/other', runId: 'run-old' }),
+    ).toEqual({ action: 'remote' });
+  });
+
+  it('names a missing binding instead of opening the current run', () => {
+    expect(agentOpenTarget(page, { instance: 'inst-1', workspace: '/workspace/scoped', runId: '' }).action).toBe('missing');
+    expect(agentOpenTarget(page, { instance: '', workspace: '/workspace/scoped', runId: 'run-old' }).action).toBe('missing');
   });
 });

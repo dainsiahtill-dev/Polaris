@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from polaris.cells.roles.runtime.internal.engineering_project_profile import (
+    authorize_project_materials,
     detect_project_profile,
     profile_fingerprint,
     prompt_additions,
@@ -42,3 +43,21 @@ def test_binary_artifacts_are_signals(tmp_path: Path) -> None:
     binary.write_bytes(b"\x7fELF")
     profile = detect_project_profile(tmp_path)
     assert "target/release/app" in profile["signals"]
+
+
+def test_authorized_adapter_stays_and_ungranted_adapter_is_withheld(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text("{}", encoding="utf-8")
+    profile = detect_project_profile(tmp_path)
+    withheld = authorize_project_materials(profile, ["read_file"])
+    assert withheld["capabilities"] == []
+    assert "browser_observe" not in withheld["guidance"]
+    kept = authorize_project_materials(profile, ["browser_observe"])
+    assert kept["capabilities"] == ["browser_observe"]
+    assert "browser_observe" in kept["guidance"]
+    reverse = {
+        "project_type": "reverse_engineering",
+        "capabilities": [],
+        "mcp_hints": ["REA"],
+        "guidance": "优先使用 REA",
+    }
+    assert authorize_project_materials(reverse, ["mcp__rea__disasm"])["mcp_hints"] == ["REA"]

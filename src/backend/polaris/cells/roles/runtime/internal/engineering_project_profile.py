@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -105,6 +105,33 @@ def detect_project_profile(workspace: Path) -> dict[str, Any]:
         "mcp_hints": sorted(set(rule.get("mcp_hints") or [])),
         "guidance": str(rule.get("guidance") or ""),
     }
+
+
+def authorize_project_materials(profile: Mapping[str, Any], granted: Collection[str]) -> dict[str, Any]:
+    """Keep project facts. Ungranted adapters stay out of model-facing materials."""
+
+    from polaris.kernelone.tool_execution.tool_spec_registry import ToolSpecRegistry
+
+    raw = {str(name) for name in granted}
+    allowed = raw | {ToolSpecRegistry.get_canonical(name) for name in raw}
+    capabilities = [str(item) for item in profile.get("capabilities") or [] if str(item) in allowed]
+    hints: list[str] = []
+    for hint in profile.get("mcp_hints") or []:
+        needle = str(hint).strip().lower()
+        if needle and any(name.lower().startswith("mcp__") and needle in name.lower() for name in raw):
+            hints.append(str(hint))
+    result = dict(profile)
+    result["capabilities"] = capabilities
+    result["mcp_hints"] = hints
+    withheld = [str(item) for item in profile.get("capabilities") or [] if str(item) not in allowed]
+    withheld_hints = [str(item) for item in profile.get("mcp_hints") or [] if str(item) not in hints]
+    if withheld or withheld_hints:
+        result["guidance"] = (
+            f"项目类型是 {profile.get('project_type') or 'generic'}。"
+            "未授权的适配器不进入请求，也不能当作已装配工具。"
+            "只使用宿主已授权的工具，并保留声明的检查。"
+        )
+    return result
 
 
 def prompt_additions(profile: Mapping[str, Any]) -> list[dict[str, str]]:

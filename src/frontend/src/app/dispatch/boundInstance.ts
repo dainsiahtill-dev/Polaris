@@ -6,6 +6,17 @@ import {
 } from '@/services/instances';
 import type { DispatchIdentity } from './dispatchGraph';
 
+export function agentOpenTarget(
+  page: { instanceId: string; workspace: string },
+  identity: { instance?: string; workspace?: string; runId?: string },
+): { action: 'local' } | { action: 'remote' } | { action: 'missing'; message: string } {
+  if (!identity.runId || !identity.instance || !identity.workspace || !page.instanceId || !page.workspace) {
+    return { action: 'missing', message: '缺少绑定：无法打开指定工程运行。' };
+  }
+  if (identity.instance === page.instanceId && identity.workspace === page.workspace) return { action: 'local' };
+  return { action: 'remote' };
+}
+
 export function resolveWorkerWorkbench(
   instances: readonly PolarisInstance[],
   run: DispatchIdentity,

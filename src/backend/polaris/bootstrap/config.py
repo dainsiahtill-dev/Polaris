@@ -360,10 +360,46 @@ class ServerConfig(BaseModel):
     engineering_max_tool_output_bytes: int = Field(default=64_000, gt=0)
     engineering_verification_output_roots: tuple[str, ...] = ()
     engineering_require_qa: bool = True
+    engineering_persistence_check: str | None = None
     engineering_retain_verified_candidate: bool = False
     engineering_routing_record_file: str | None = None
     engineering_routing_record_sha256: str | None = None
     engineering_counterexample_refs: tuple[dict[str, Any], ...] = ()
+    engineering_integration_destination: str | None = None
+
+    @field_validator("engineering_persistence_check")
+    @classmethod
+    def validate_persistence_check(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if (
+            not isinstance(value, str)
+            or not value.strip()
+            or value != value.strip()
+            or "\n" in value
+            or "\r" in value
+            or "\0" in value
+        ):
+            raise ValueError("engineering_persistence_check must be one nonempty command line")
+        return value
+
+    @field_validator("engineering_integration_destination")
+    @classmethod
+    def validate_integration_destination(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parts = value.split("/")
+        nul = chr(0)
+        if (
+            not value
+            or value != value.strip()
+            or nul in value
+            or "\\" in value
+            or value.startswith("/")
+            or any(part in {"", ".", "..", ".polaris", ".git"} for part in parts)
+        ):
+            raise ValueError("host integration destination must be one canonical relative path")
+        return value
 
     host: str = Field(default="127.0.0.1", description="Server bind host")
     port: int = Field(default=DEFAULT_BACKEND_PORT, description="Server port")

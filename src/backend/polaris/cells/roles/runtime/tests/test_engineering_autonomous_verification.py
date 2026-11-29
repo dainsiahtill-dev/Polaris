@@ -192,6 +192,7 @@ async def test_isolated_qa_frame_restores_the_director_deadline(
 
     monkeypatch.setattr(service, "run_role", fake_run)
     monkeypatch.setattr(service, "_qa_review_limits", lambda limits, _session: replace(limits, deadline=now + 45))
+    monkeypatch.setattr(service.store, "append_event", lambda *_args, **_kwargs: 1)
     token = service._owner.set((command, scope, host, cancel, object()))
     try:
         await service._run_isolated_qa(command, scope=scope, limits=host, cancel=cancel)
@@ -308,6 +309,11 @@ async def test_unanswered_provider_continues_the_same_director(
     transport_failures = [event for event in events if event["payload"].get("provider_transport_failure")]
     assert transport_failures, [event["kind"] for event in events]
     assert transport_failures[0]["role"] == "director"
+    timeouts = [event for event in events if event["kind"] == "provider_timeout"]
+    assert timeouts, [event["kind"] for event in events]
+    assert timeouts[0]["role"] == "director"
+    assert timeouts[0]["payload"]["error_category"] == "timeout"
+    assert timeouts[0]["payload"]["source"] == "provider_response"
     row = service.snapshot(command.session_id, workspace=isolated_workspace)
     assert row["verification"] == "passed" and row["qa_verdict"] == "approved"
     assert row["project_outcome"] == "accepted", row

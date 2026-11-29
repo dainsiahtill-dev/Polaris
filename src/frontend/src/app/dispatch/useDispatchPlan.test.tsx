@@ -2,6 +2,7 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 import { gzipSync } from 'node:zlib';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getWorkPlan } from '@/services/engineeringRunService';
+import { buildDispatchLedger } from './dispatchLedger';
 import { WORK_PLAN_PROMPTS } from './workPlan';
 import { useDispatchPlan } from './useDispatchPlan';
 
@@ -16,10 +17,12 @@ const transport = vi.hoisted(() => {
       };
     }),
     emit: (message: unknown) => incoming?.(message),
+    connected: true,
+    reconnecting: false,
   };
 });
 vi.mock('@/runtime/transport', () => ({
-  useConnectionState: () => ({ connected: true, reconnecting: false, error: null }),
+  useConnectionState: () => ({ connected: transport.connected, reconnecting: transport.reconnecting, error: null }),
   useTransportActions: () => transport,
   useMessageHandler: () => transport,
 }));
@@ -34,8 +37,8 @@ const make = (revision: number, workspace = '/active') => ({
   revision,
   catalog_revision: 1,
   plans: [{ request_key: 'p1', plan_sha256: hash, project: 'Release' }],
-  claimable: [],
-  waiting: [],
+  claimable: [] as Array<Record<string, unknown>>,
+  waiting: [] as Array<Record<string, unknown>>,
   acceptance: { owner: 'qa' },
   questions: WORK_PLAN_PROMPTS.map((prompt, i) => ({
     id: String(i),
@@ -178,5 +181,159 @@ describe('work plan runtime binding', () => {
     expect(result.current.view?.revision).toBe(2);
     expect(result.current.view?.capacity?.dispatchable).toBe(0);
     expect(vi.mocked(getWorkPlan)).toHaveBeenCalledTimes(1);
+  });
+
+  it('follows one task from claimable to closed and ignores a duplicate or foreign push', async () => {
+    const bone = {
+      id: 'bone',
+      package: 'lab',
+      kind: 'research',
+      deliverable: '骨骼',
+      inputs: [],
+      outputs: [],
+      depends_on: [],
+      write_boundary: 'bone',
+      exclusive_resources: [],
+    };
+    const stage = (revision: number, status: 'ready' | 'claimed' | 'submitted' | 'accepted') => ({
+      ...make(revision),
+      claimable: status === 'ready' ? [bone] : [],
+      waiting:
+        status === 'ready'
+          ? []
+          : [{ id: 'bone', status, waiting_on: [], holder: 'director-a', attempt_id: 'try-1', candidate_sha256: null, failure: null }],
+    });
+    vi.mocked(getWorkPlan).mockResolvedValue({ ok: true, data: stage(1, 'ready') });
+    const { result } = renderHook(() => useDispatchPlan('/active', 'p1'));
+    await waitFor(() => expect(buildDispatchLedger(result.current.view)?.claimable.map((item) => item.id)).toEqual(['bone']));
+    act(() => transport.emit(event(stage(2, 'claimed'))));
+    await waitFor(() => expect(buildDispatchLedger(result.current.view)?.executing[0]?.actor).toBe('director-a'));
+    act(() => transport.emit(event(stage(3, 'submitted'))));
+    await waitFor(() => expect(buildDispatchLedger(result.current.view)?.review.map((item) => item.id)).toEqual(['bone']));
+    act(() => transport.emit(event(stage(4, 'accepted'))));
+    await waitFor(() => expect(buildDispatchLedger(result.current.view)?.closed.map((item) => item.id)).toEqual(['bone']));
+    const duplicate = stage(4, 'ready');
+    const foreign = stage(8, 'ready');
+    foreign.workspace = '/other';
+    act(() => {
+      transport.emit(event(duplicate));
+      transport.emit(event(foreign));
+    });
+    expect(buildDispatchLedger(result.current.view)?.closed.map((item) => item.id)).toEqual(['bone']);
+    expect(result.current.view?.revision).toBe(4);
+  });
+});
+
+
+describe('dispatch observation boundaries', () => {
+  it('keeps a timestamped reading across disconnect and does not recount the same capacity revision', async () => {
+    transport.connected = true;
+    const scope = 'e'.repeat(64);
+    const observed = 1_700_000_000;
+    const capacity = {
+      scope: 'host_shared_pool',
+      scope_id: scope,
+      revision: 4,
+      observation_mode: 'runtime.v2',
+      observed_at: observed,
+      platform_limit: 3,
+      reserved: 1,
+      occupied: 0,
+      dispatchable: 2,
+      unknown: [],
+      pools: [],
+    };
+    vi.mocked(getWorkPlan).mockResolvedValue({ ok: true, data: { ...make(1), capacity } });
+    const { result, rerender } = renderHook(() => useDispatchPlan('/active'));
+    await waitFor(() => expect(result.current.view?.capacity?.reserved).toBe(1));
+    expect(result.current.view?.capacity?.observedAt).toBe(observed);
+    act(() => {
+      transport.connected = false;
+    });
+    rerender();
+    expect(result.current.connected).toBe(false);
+    expect(result.current.view?.capacity?.observedAt).toBe(observed);
+    expect(result.current.view?.capacity?.reserved).toBe(1);
+    expect(result.current.view?.capacity?.dispatchable).toBeNull();
+    expect(result.current.view?.capacity?.unknown).toEqual([
+      { field: 'dispatchable', source: '连接中断，不能确认可派数' },
+    ]);
+    act(() => {
+      transport.connected = true;
+      transport.emit({
+        type: 'EVENT',
+        protocol: 'runtime.v2',
+        event: {
+          channel: 'status.capacity',
+          type: 'capacity.changed',
+          payload: { workspace: '/active', scope_id: scope, revision: 4, capacity },
+        },
+      });
+    });
+    rerender();
+    expect(result.current.view?.capacity?.reserved).toBe(1);
+    expect(result.current.view?.capacity?.dispatchable).toBeNull();
+    act(() => {
+      transport.emit({
+        type: 'EVENT',
+        protocol: 'runtime.v2',
+        event: {
+          channel: 'status.capacity',
+          type: 'capacity.changed',
+          payload: {
+            workspace: '/active',
+            scope_id: scope,
+            revision: 5,
+            capacity: { ...capacity, revision: 5, dispatchable: 1, reserved: 2 },
+          },
+        },
+      });
+    });
+    rerender();
+    expect(result.current.view?.capacity?.reserved).toBe(2);
+    expect(result.current.view?.capacity?.dispatchable).toBe(1);
+    transport.connected = true;
+  });
+
+  it('clears a confirmed start count on disconnect and keeps the local start bound', async () => {
+    transport.connected = true;
+    const starts = {
+      confirmed: 2,
+      local_upper_bound: 3,
+      pairs: [{ task_id: 'paint', worker_instance: 'alpha', pool_id: 'physical' }],
+      unmatched: [],
+      idle_workers: 2,
+      unknown: [],
+      budget: '任务没有数值预算字段，配对不按预算裁剪',
+    };
+    vi.mocked(getWorkPlan).mockResolvedValue({ ok: true, data: { ...make(1), starts } });
+    const { result, rerender } = renderHook(() => useDispatchPlan('/active'));
+    await waitFor(() => expect(result.current.view?.starts?.confirmed).toBe(2));
+    expect(result.current.view?.starts?.localUpperBound).toBe(3);
+    act(() => {
+      transport.connected = false;
+    });
+    rerender();
+    expect(result.current.view?.starts?.confirmed).toBeNull();
+    expect(result.current.view?.starts?.localUpperBound).toBe(3);
+    expect(result.current.view?.starts?.unknown).toEqual([
+      { field: 'confirmed', source: '连接中断，不能确认可开工数' },
+    ]);
+    transport.connected = true;
+  });
+
+  it('does not keep the previous project after the workspace changes', async () => {
+    transport.connected = true;
+    vi.mocked(getWorkPlan).mockImplementation(async (workspace: string) => ({
+      ok: true,
+      data: { ...make(1, workspace), project: workspace === '/active' ? 'Alpha' : 'Beta' },
+    }));
+    const { result, rerender } = renderHook(({ ws }: { ws: string }) => useDispatchPlan(ws), {
+      initialProps: { ws: '/active' },
+    });
+    await waitFor(() => expect(result.current.view?.project).toBe('Alpha'));
+    rerender({ ws: '/other' });
+    await waitFor(() => expect(result.current.view?.project).toBe('Beta'));
+    expect(result.current.view?.workspace).toBe('/other');
   });
 });
