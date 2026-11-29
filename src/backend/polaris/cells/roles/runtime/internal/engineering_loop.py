@@ -1417,13 +1417,21 @@ async def run_engineering_loop(
                         role=command.role,
                         payload=research_observation,
                     )
-            # 只有在候选已经通过验证之后才让位：那之前强行收尾只会把未验证的
-            # 候选交给审查，而首次验证本身有独立预算点。
+            # 契约：首次验证之前不让位（下面断言）。
+            # 交棒条件：验证通过（契约），或剩余预算已不足以完成验证+审查（兜底）。
+            # 慢生成会让"验证通过"来得极晚 → 超过 host deadline → QA 没机会
+            # （实测 L4-40：5431s 超时，QA 未运行）。
+            _reserve = qa_review_reserve_seconds(
+                deadline=limits.deadline, created_at=_created_at, observed_at=time.time()
+            )
+            _verification_unaffordable = (
+                limits.deadline is not None and time.time() >= float(limits.deadline) - _reserve
+            )
             if (
                 command.role == "director"
                 and director_deadline is not None
-                and candidate_verification_passed
                 and time.time() >= director_deadline
+                and (candidate_verification_passed or _verification_unaffordable)
             ):
                 # 到点让位：独立审查需要足读源码与截图的时间，否则它会交出一份
                 # "证据不足"的裁决，整轮停在 unknown（实测 L1-01：审查刚要读源码
