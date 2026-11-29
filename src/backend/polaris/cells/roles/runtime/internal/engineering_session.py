@@ -14,6 +14,7 @@ import os
 import re
 import sqlite3
 import stat
+import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
@@ -119,6 +120,7 @@ class EngineeringSessionStore:
             raise ValueError("workspace must be a directory")
         self.control_root = self.workspace / ".polaris" / "runtime" / "engineering"
         self.database_path = self.control_root / "sessions.sqlite3"
+        self._thread_locks = threading.local()
         self.lock_path = self.control_root / "workspace.lock"
         self._control_identities: dict[Path, tuple[int, int]] = {}
         current = self.workspace
@@ -1889,7 +1891,24 @@ class EngineeringSessionStore:
 
     @contextmanager
     def acquire_workspace(self, workspace: Path) -> Iterator[None]:
-        """Acquire nonblocking Linux/WSL flock; process death releases ownership."""
+        """Acquire nonblocking Linux/WSL flock; process death releases ownership.
+
+        同线程可重入：flock 是 per-fd 的，同一线程在已持锁时再 acquire 会自撞
+        （实测重构后 submit_worker_candidate 与先前的 parent 操作重入 →
+        WorkspaceBusyError）。跨线程仍互斥。
+        """
+        key = str(workspace)
+        held = getattr(self._thread_locks, "held", None)
+        if held is None:
+            held = {}
+            self._thread_locks.held = held
+        if held.get(key, 0) > 0:
+            held[key] += 1
+            try:
+                yield
+            finally:
+                held[key] -= 1
+            return
         self._assert_workspace(workspace)
         try:
             import fcntl
@@ -1905,9 +1924,11 @@ class EngineeringSessionStore:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise WorkspaceBusyError("engineering workspace already has an active writer") from error
+            held[key] = 1
             try:
                 yield
             finally:
+                held[key] -= 1
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
         finally:
             os.close(descriptor)
