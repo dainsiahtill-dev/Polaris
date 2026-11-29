@@ -449,7 +449,10 @@ def _wrap_up_cycle_allowance() -> int:
 # submitting report_review (observed: 69 QA execute_commands, no report, run
 # cancelled at budget). Bound the QA frame's turns: warn at the limit, hard
 # finish shortly after so the run keeps an honest terminal state.
-_FIRST_VERIFICATION_FRACTION_DEFAULT = 0.4
+_FIRST_VERIFICATION_FRACTION_DEFAULT = 0.15
+# 0.4（2160s）太晚：慢生成（实测 136-310s/轮）下 Director 会用满预算才验证，
+# 验证通过时已超过 host deadline → QA 没机会（L4-40/L5-41）。提前到 0.15（810s）
+# 让验证早通过、交棒早发生，QA 有份额。契约（验证通过才让位）保持不变。
 _QA_TURN_LIMIT_DEFAULT = 50
 _QA_TURN_GRACE = 5
 # The Director has no hard stop of its own, so a slow run hands the reviewer
