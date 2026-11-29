@@ -1072,7 +1072,6 @@ class EngineeringRunService:
     ) -> dict[str, Any]:
         self._assert_workspace(workspace)
         from polaris.cells.roles.runtime.internal.engineering_work_plan import judge_work
-
         from polaris.cells.roles.runtime.internal.engineering_work_worker import require_worker_settled
 
         with self.store.acquire_workspace(self.workspace):
@@ -1191,9 +1190,7 @@ class EngineeringRunService:
 
     def reopen_work_task(self, *, workspace: Path, plan_sha256: str, task_id: str) -> dict[str, Any]:
         self._assert_workspace(workspace)
-        from polaris.cells.roles.runtime.internal.engineering_work_plan import reopen_work_task
-
-        from polaris.cells.roles.runtime.internal.engineering_work_plan import current_work_attempt
+        from polaris.cells.roles.runtime.internal.engineering_work_plan import current_work_attempt, reopen_work_task
         from polaris.cells.roles.runtime.internal.engineering_work_worker import require_worker_settled
 
         with self.store.acquire_workspace(self.workspace):
@@ -3134,6 +3131,14 @@ class EngineeringRunService:
                             "relevant source first, then rule on each clause with observed evidence "
                             "(pass/fail/unknown stating what you actually saw). A matrix with no pass and "
                             "no fail is rejected."
+                            + (
+                                "\n\n逐条填写下面这个模板（每条 clause 一行，status 必须是 "
+                                "pass/fail/unknown 之一，evidence 写你实际看到的）：\n"
+                                + "\n".join(
+                                    f"- clause: {clause} | status: <pass|fail|unknown> | evidence: <你的观察>"
+                                    for clause in extract_goal_clauses(str(row['instruction'] or ""))
+                                )
+                            )
                         ),
                         reuse_durable=False,
                     )
