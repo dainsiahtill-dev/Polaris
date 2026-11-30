@@ -26,6 +26,13 @@ if self.review_clauses and not clause_findings:
    `command.instruction` 原文最稳）。
 2. 该测试的 `command` 构造要**放到 enqueue 之前**（否则 UnboundLocal）。
 
+## 实测代价（2026-11-30）
+
+产品校验实现后，**96 条测试红** —— 因为它们都用"交白卷"的 fixture。
+这不是局部改动：**QA 白卷校验需要 96 个 fixture 联动**（每个 report_review
+都要带与 `extract_goal_clauses` 匹配的 clause_findings，evidence 用真实 call_id）。
+已回退保绿。**必须与重构 Agent 的 fixture 一并做**。
+
 ## 若仍不行
 
 说明模型连"调 report_review 填模板"都不做 → 需要 **function-calling 硬约束**
