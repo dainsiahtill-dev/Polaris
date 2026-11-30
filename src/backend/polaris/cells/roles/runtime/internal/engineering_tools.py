@@ -549,6 +549,10 @@ class EngineeringTools:
                 ):
                     raise ValueError("major_findings must contain nonempty text")
                 clause_findings = normalize_clause_findings(args.get("clause_findings"))
+                if self.review_clauses and not clause_findings:
+                    # 实测 L5-43..50：QA 做 83 turns、读 34 次源码、report_review 3 次
+                    # 全交白卷（模型层拒绝裁决）。fail-closed 拒绝，宿主再要一次。
+                    raise ValueError("report_review 必须逐条填写条款；交白卷算未裁决")
                 approved = args["approved"]
                 if approved and any(f.status == "fail" for f in clause_findings):
                     # A fail finding means the candidate is not acceptable, so the

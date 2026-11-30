@@ -88,7 +88,17 @@ async def test_collaborative_qa_runs_independent_checks_without_changing_verifie
         _calls(("qa-independent", "run_command", {"cmd": private_check, "timeout": 10})),
         _calls(("qa-write-attempt", "execute_command", {"command": forbidden_write, "timeout": 10})),
         _calls(
-            ("qa-review", "report_review", {"approved": True, "feedback": "Computed 16; candidate write was refused."})
+            (
+                "qa-review",
+                "report_review",
+                {
+                    "approved": True,
+                    "feedback": "Computed 16; candidate write was refused.",
+                    "clause_findings": [
+                        {"clause": "Check the existing values.", "status": "pass", "evidence": "qa-independent"}
+                    ],
+                },
+            )
         ),
     ]:
         if protocol == "anthropic":
